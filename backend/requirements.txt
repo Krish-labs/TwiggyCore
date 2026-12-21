@@ -1,0 +1,4 @@
+SQLAlchemy>=2.0
+alembic>=1.17
+psycopg2-binary>=2.9
+pytest>=8.0
