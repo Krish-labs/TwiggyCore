@@ -33,12 +33,12 @@ Do stages in order, one branch and one session each. Tick boxes only when verifi
 
 ## Stage 1: Foundation
 
-- [ ] Analyze the dataset and show real output: counts, fields, cities, open/closed, allergen and diet values, Jain flag meaning (check the dataset README)
-- [ ] Scan restaurant **and dish** text for injection patterns; save findings to `docs/data_report.md`
-- [ ] Record the injection-handling decision (flag at ingestion, neutralize at output)
-- [ ] Schema and Alembic migration (supplied IDs, integer paise for money)
-- [ ] Idempotent seed script
-- [ ] Tests that query the DB for counts and known records
+- [x] Analyze the dataset and show real output: counts, fields, cities, open/closed, allergen and diet values, Jain flag meaning (check the dataset README)
+- [x] Scan restaurant **and dish** text for injection patterns; save findings to `docs/data_report.md`
+- [x] Record the injection-handling decision (flag at ingestion, neutralize at output)
+- [x] Schema and Alembic migration (supplied IDs, integer paise for money)
+- [x] Idempotent seed script
+- [x] Tests that query the DB for counts and known records
 
 **Done when:** seed runs twice with identical results and the data report is saved.
 
