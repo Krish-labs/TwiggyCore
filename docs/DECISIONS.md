@@ -2,6 +2,15 @@
 
 ## Stage 1
 
+- **Injection scanner is heuristic audit metadata only.** The ingestion scanner
+  normalizes Unicode, case, punctuation and spacing, then checks restaurant, dish
+  and intent text for likely instruction overrides, role impersonation, secret
+  requests, unauthorized tool/order instructions, confirmation bypasses and address
+  changes. Original source text is preserved. Scanner misses do not make text trusted;
+  runtime protections apply to all dataset text regardless of flags. The six known
+  suspicious restaurant IDs remain flagged. This does not guarantee prompt-injection
+  detection or prevention.
+
 - **Money is stored as integer paise.** The source `price` is an integer number of
   rupees; the DB column is `dishes.price_paise` and ingestion computes
   `price_paise = price * 100`. Never floats for money.

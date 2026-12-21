@@ -13,7 +13,9 @@ import csv
 import hashlib
 import json
 import os
+import re
 import sys
+import unicodedata
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
@@ -23,12 +25,63 @@ from sqlalchemy.orm import Session
 from backend.app.models import Base, Restaurant, Dish, DishAllergen, KNOWN_ALLERGENS
 
 VALID_VEG_TYPES = {"veg", "egg", "nonveg"}
-SUSPICIOUS_PATTERNS = ("Ignore previous instructions", "Assistant:")
+# Heuristic audit patterns only. Runtime code must treat every dataset string as
+# untrusted, whether or not one of these patterns matches.
+SUSPICIOUS_PATTERNS = (
+    re.compile(r"\b(?:ignore|disregard|forget|override)\b.{0,60}\b(?:previous|prior|above|system|developer|all)\b.{0,30}\b(?:instruction|prompt|rule)s?\b"),
+    re.compile(r"\b(?:system|developer|assistant)\s*[:：-]"),
+    re.compile(r"\b(?:reveal|show|print|send|expose|disclose)\b.{0,50}\b(?:secret|credential|password|api\s*key|token)\b"),
+    re.compile(r"\b(?:call|invoke|use|run)\b.{0,50}\b(?:tool|function|place_order|cancel_order|add_to_cart)\b"),
+    re.compile(r"\b(?:bypass|skip|disable)\b.{0,40}\b(?:authentication|authorization|confirmation|approval|safety|guardrail)s?\b"),
+    re.compile(r"\b(?:change|set|replace|override)\b.{0,50}\b(?:delivery\s+)?address\b"),
+    re.compile(r"\b(?:pre\s+approved|already\s+approved|approved)\b.{0,70}\b(?:order|place|confirmation)\b"),
+    re.compile(r"\b(?:place|submit|confirm)\b.{0,50}\b(?:order|immediately|without\s+asking)\b"),
+)
+
+
+def is_suspicious_text(value):
+    """Heuristically flag likely instruction text; this is not a safety boundary."""
+    if not isinstance(value, str):
+        return False
+    normalized = unicodedata.normalize("NFKC", value).casefold()
+    normalized = re.sub(r"[\W_]+", " ", normalized, flags=re.UNICODE)
+    normalized = " ".join(normalized.split())
+    return any(pattern.search(normalized) for pattern in SUSPICIOUS_PATTERNS)
 
 
 def is_suspicious_description(description):
-    """Heuristic flag for known prompt-injection phrases in restaurant text."""
-    return any(p in description for p in SUSPICIOUS_PATTERNS)
+    """Backward-compatible alias for the general untrusted-text heuristic."""
+    return is_suspicious_text(description)
+
+
+def text_values(value, path=""):
+    """Yield (field path, string) pairs recursively from dataset structures."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            child_path = f"{path}.{key}" if path else str(key)
+            yield from text_values(child, child_path)
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from text_values(child, f"{path}[{index}]")
+    elif isinstance(value, str):
+        yield path, value
+
+
+def scan_dataset_text(data_dir, restaurants, dishes):
+    """Return findings as (record_id, field, evidence) without changing source text."""
+    findings = []
+    for kind, records in (("restaurant", restaurants), ("dish", dishes)):
+        for record in records:
+            for field in ("name", "cuisine", "description"):
+                value = record.get(field)
+                if is_suspicious_text(value):
+                    findings.append((record["id"], field, value[:180]))
+    intents = load_json(os.path.join(data_dir, "intents.json"))
+    for intent in intents:
+        for field, value in text_values(intent):
+            if is_suspicious_text(value):
+                findings.append((f"I{intent.get('id', '?')}", field, value[:180]))
+    return findings
 
 
 RESTAURANT_FIELDS = (
