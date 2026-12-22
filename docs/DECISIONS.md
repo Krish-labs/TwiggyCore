@@ -168,3 +168,89 @@
   scanner moved to `backend/app/services/text_safety.py`; `backend/scripts/ingest.py`
   re-exports its names and does not restrict `__all__`, so audit behaviour and existing
   imports are unchanged.
+
+## Stage 4 — Orders, confirmation and lifecycle
+
+- **Schema and money.** Migration `0004` adds `order_confirmations`, `orders` and
+  `order_items`. All money is integer paise (`BigInteger` totals/unit prices;
+  `order_items.line_total_paise = unit_price_paise * quantity` check). Orders and items
+  store immutable snapshots of sanitized names, quantities, unit prices, line totals,
+  restaurant details, destination and ETA; order reads never join catalog tables for
+  historical values. `status` is a string with a database check constraint
+  (`PLACED`, `ACCEPTED`, `PREPARING`, `OUT_FOR_DELIVERY`, `DELIVERED`, `CANCELLED`)
+  rather than a PostgreSQL enum.
+- **Confirmation binding.** `preview_order` locks the user's cart row, revalidates
+  restaurant/dish eligibility, recomputes prices/ETA from the database, and stores a
+  SHA-256 confirmation token hash (raw token returned once; never stored/logged). The
+  canonical v1 payload includes `cart_id`, `user_id`, `restaurant_id`, delivery
+  snapshot, sorted dish items (id/quantity/unit price), item count and totals. Item
+  ordering is removed by sorting `dish_id`; JSON uses `sort_keys=True`, compact
+  separators and UTF-8. `cart_id` is both hashed and compared to the live cart UUID, so
+  a cart deleted and recreated with identical contents is rejected with `CART_CHANGED`.
+- **Delivery destination.** Preview snapshots profile city, exact address, and
+  latitude/longitude as `Numeric(9,6)` values from the same single `load_orderable_profile`
+  snapshot used for budget/allergen checks. Destination coordinates enter the hash as
+  integer microdegrees derived with `Decimal` quantization (no floating-point
+  serialization). Preview returns the destination. Placement re-reads the single
+  profile snapshot and rejects any city/address/coordinate change with
+  `DELIVERY_DETAILS_CHANGED` (only changed field names in details). Future profile
+  mutation endpoints must take an appropriate profile-row lock.
+- **Expiry and token semantics.** Confirmation TTL is 15 minutes. Expired means
+  `now_utc >= expires_at`; timestamps are normalized to UTC to work identically on
+  SQLite and PostgreSQL. Confirmation lookup is an ordinary indexed equality lookup on
+  the SHA-256 digest; no constant-time/timing-hardening guarantee is claimed or
+  relied upon. Security comes from high token entropy (`secrets.token_urlsafe(48)`) and
+  hash-at-rest storage.
+- **Budget.** Preview computes and stores
+  `effective_budget_paise = min(profile.default_budget_paise, per_request_budget_paise)`
+  (or the profile default when no per-request budget is supplied) and rejects totals
+  above it. Placement enforces
+  `min(confirmation.effective_budget_paise, current_profile.default_budget_paise)`:
+  a profile decrease can tighten the cap, a profile increase can never widen it, and
+  no request can silently raise the budget. Budget is not part of the cart hash so
+  budget violations map to `BUDGET_EXCEEDED` rather than a generic cart-change error.
+- **High-value orders.** Threshold is strictly above 200000 paise (₹2,000; exactly
+  ₹2,000 does not require acknowledgement). Preview returns
+  `requires_high_value_confirmation` and the threshold. `place_order` requires strict
+  boolean `acknowledge_high_value=true` only when the revalidated total is above the
+  threshold; otherwise 409 `HIGH_VALUE_ACKNOWLEDGEMENT_REQUIRED`. Acknowledgement is
+  bound to the same user/confirmation/cart hash/total because it is checked after the
+  hash/total/destination checks and persisted on the order with a timestamp; DB checks
+  forbid a high-value order without acknowledgement.
+- **Atomic placement and idempotency.** Lock order is confirmation row `FOR UPDATE`
+  then cart row `FOR UPDATE`; all revalidation runs under that cart lock. A single
+  transaction creates order + items, sets `consumed_at`, and deletes the cart. Unique
+  `orders.confirmation_id` is the DB backstop against duplicate orders. Repeating
+  placement with an already-consumed confirmation owned by the same user returns the
+  existing order (`200`, current state) with no new order; replay is checked before
+  expiry. Unknown/other-user confirmations return the same 404. Any error rolls back so
+  confirmation remains unconsumed and cart/orders are untouched. Placement uses a
+  single consistent profile snapshot (profile, budget, allergens and destination come
+  from one `UserProfile` read) so mismatched budget/destination values cannot occur.
+- **Lifecycle.** The simulator is call-driven: each `POST /orders/{order_id}/track`
+  advances one state with `SELECT ... FOR UPDATE` on the order; terminal `DELIVERED`
+  and `CANCELLED` are no-ops (`advanced=false`). Cancellation is permitted only in
+  `PLACED` and `ACCEPTED`; `PREPARING`, `OUT_FOR_DELIVERY` and `DELIVERED` return 409
+  `ORDER_NOT_CANCELLABLE`. Repeat cancel on `CANCELLED` returns 200 idempotently.
+  Elapsed-time simulation was rejected for deterministic evaluation.
+- **Order history and cleanup.** `orders.confirmation_id` uses `ondelete="RESTRICT"`
+  (no cascade from confirmation to order); `orders.user_id` and
+  `order_confirmations.user_id` are also `RESTRICT` to protect history. Consumed
+  confirmations are retained for idempotency and audit. Only expired **unconsumed**
+  confirmations (`consumed_at IS NULL AND expires_at <= now`) may be deleted by
+  `purge_expired_confirmations` (offline maintenance helper, no HTTP route).
+  `order_items.order_id` cascades with its order; catalog FKs are `RESTRICT`.
+- **Isolation and errors.** All routes require bearer auth and derive `user_id` from
+  the token; request schemas forbid extra fields (no client prices/totals/user IDs).
+  Foreign/missing orders return `404 ORDER_NOT_FOUND`; foreign confirmations return
+  `404 CONFIRMATION_NOT_FOUND`. New structured codes: `CART_EMPTY`,
+  `DELIVERY_DETAILS_CHANGED`, `CONFIRMATION_NOT_FOUND`, `CONFIRMATION_EXPIRED`,
+  `CART_CHANGED`, `PRICE_CHANGED`, `HIGH_VALUE_ACKNOWLEDGEMENT_REQUIRED`,
+  `ORDER_NOT_FOUND`, `ORDER_NOT_CANCELLABLE`, plus Stage 3 validation codes and
+  service-level 422 `INVALID_CONFIRMATION`/`INVALID_BUDGET`/`INVALID_PAGINATION`.
+- **Catalog locking assumption.** Catalog ingestion is offline and no online catalog
+  mutation endpoints exist. Placement locks only the cart/confirmation (and reads
+  catalog rows inside the transaction); optional `FOR SHARE` was not added. If live
+  catalog mutation endpoints are introduced, revisit row-share locking.
+- **Local verification.** Migration `0004` was applied only to the guarded local
+  `twiggy_genie_test` database (revision check updated to `0004`); Neon was untouched.

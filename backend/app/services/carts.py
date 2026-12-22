@@ -386,3 +386,18 @@ def delete_cart_item(session, user_id, dish_id, *, now=None):
         session.rollback()
         raise
     return view_cart(session, user_id, now=current)
+
+
+def lock_existing_cart(session, user_id):
+    """Public wrapper used by Stage 4 order services to lock an existing cart."""
+    return _load_cart(session, user_id, lock=True)
+
+
+def validate_orderable_dish(session, profile, dish_id, now):
+    """Public wrapper over the Stage 3 orderability guardrail."""
+    return _validate_orderable_dish(session, profile, dish_id, now)
+
+
+def build_cart_view(session, cart, profile, now):
+    """Public wrapper over the Stage 3 cart view normalization."""
+    return _cart_view_data(session, cart, profile, now)

@@ -61,8 +61,8 @@ services as the REST API), money in integer paise, supplied dataset IDs preserve
 
 ## Stage 3 status — commerce API and carts
 
-Migration `0003` (local test database required at `0003` for PostgreSQL tests) adds
-`carts` and `cart_items`. Guardrails live in `backend/app/services/` so the future MCP
+Migration `0003` (the local test database is now required at `0004` after Stage 4)
+adds `carts` and `cart_items`. Guardrails live in `backend/app/services/` so the future MCP
 server can share them; the REST routes are thin wrappers. All money is integer paise;
 cart prices and totals are recomputed from the database.
 
@@ -111,6 +111,45 @@ curl -X PATCH http://127.0.0.1:8000/api/v1/cart/items/D0001 \
   -d '{"quantity": 2}'
 curl -X DELETE -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:8000/api/v1/cart/items/D0001
+```
+
+## Stage 4 status — orders, confirmation and lifecycle
+
+Migration `0004` adds `order_confirmations`, `orders` and `order_items`. It is purely
+additive; the local guarded PostgreSQL test database must be at revision `0004`.
+
+| Method | Path | Notes |
+|---|---|---|
+| `POST` | `/api/v1/orders/preview` | Optional body `{"per_request_budget_paise": 50000}`. Locks/revalidates the current cart, stores a confirmation (15-minute expiry, hashed token, cart id, destination snapshot, effective budget, cart hash), returns order summary, destination, `confirmation_id`, `expires_at` and `requires_high_value_confirmation`. |
+| `POST` | `/api/v1/orders` | Body `{"confirmation_id": "...", "acknowledge_high_value": false}`. Revalidates under locks, creates order + item snapshots, consumes the confirmation atomically, clears the cart. Returns `201` for a new order, `200` with the existing order for an idempotent replay. High-value orders above ₹2,000 require `acknowledge_high_value: true`. |
+| `GET` | `/api/v1/orders` | Authenticated user's orders, newest first (`limit` 1-100 default 20, `offset` >= 0). |
+| `GET` | `/api/v1/orders/{order_id}` | Owner-only order detail with immutable item/price/restaurant/delivery snapshots. |
+| `POST` | `/api/v1/orders/{order_id}/track` | Deterministic simulator: advances `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` one state per call. |
+| `POST` | `/api/v1/orders/{order_id}/cancel` | Cancellable only in `PLACED` or `ACCEPTED`; otherwise 409 `ORDER_NOT_CANCELLABLE`. Already-cancelled returns 200 idempotently. |
+
+All six endpoints require bearer auth. Confirmation IDs are high-entropy secrets stored
+only as SHA-256 hashes; unknown or other-user confirmations and missing/foreign orders
+return 404. Preview and placement each use one consistent profile snapshot for budget,
+allergens and delivery destination; a changed cart id, cart contents, dish price,
+restaurant/dish eligibility, destination (`DELIVERY_DETAILS_CHANGED`) or budget
+(`BUDGET_EXCEEDED`) rejects placement with structured errors. Consumed confirmations
+are preserved for idempotency/audit (`orders.confirmation_id` is `RESTRICT`); only
+expired unconsumed confirmations are eligible for cleanup via
+`orders.purge_expired_confirmations` (no HTTP route). See
+[`docs/DECISIONS.md`](docs/DECISIONS.md) for full Stage 4 decisions.
+
+```bash
+# After adding items to the cart (Stage 3 flow):
+curl -X POST http://127.0.0.1:8000/api/v1/orders/preview \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{}'
+curl -X POST http://127.0.0.1:8000/api/v1/orders \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"confirmation_id": "<confirmation_id>", "acknowledge_high_value": false}'
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/api/v1/orders
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8000/api/v1/orders/<order_id>/track
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8000/api/v1/orders/<order_id>/cancel
 ```
 
 ## Getting a test token

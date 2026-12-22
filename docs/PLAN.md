@@ -74,16 +74,16 @@ Do stages in order, one branch and one session each. Tick boxes only when verifi
 
 ## Stage 4: Orders and confirmation
 
-- [ ] `preview_order` with confirmation bound to user, restaurant, cart hash, total, expiry, used flag
-- [ ] `place_order` with atomic consumption and full re-validation (allergen, diet, open status, budget)
-- [ ] Effective-budget rule and the ₹2,000 extra confirmation
-- [ ] Lifecycle simulator: PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED
-- [ ] Track and cancel; record which states allow cancel
-- [ ] Tests: other user's id, expired id, cart changed after preview, restaurant closes after preview, **same confirmation submitted twice concurrently**, over-budget, over ₹2,000
+- [x] `preview_order` with confirmation bound to user, restaurant, cart hash, total, expiry, used flag
+- [x] `place_order` with atomic consumption and full re-validation (allergen, diet, open status, budget)
+- [x] Effective-budget rule and the ₹2,000 extra confirmation
+- [x] Lifecycle simulator: PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED
+- [x] Track and cancel; record which states allow cancel
+- [x] Tests: other user's id, expired id, cart changed after preview, restaurant closes after preview, **same confirmation submitted twice concurrently**, over-budget, over ₹2,000
 
-- [ ] Tests: price changes after preview invalidate the confirmation; a changed address or fee (if any) does too
-- [ ] Tests: over ₹2,000 is rejected without the high-value acknowledgement, and the acknowledgement is bound to the same confirmation and total
-- [ ] Tests: retry of a completed `place_order` creates no duplicate order
+- [x] Tests: price changes after preview invalidate the confirmation; a changed address or fee (if any) does too
+- [x] Tests: over ₹2,000 is rejected without the high-value acknowledgement, and the acknowledgement is bound to the same confirmation and total
+- [x] Tests: retry of a completed `place_order` creates no duplicate order
 
 **Done when:** every route to `place_order` without a valid confirmation fails, and concurrent duplicates make one order.
 

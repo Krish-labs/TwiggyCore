@@ -1,5 +1,6 @@
 import unicodedata
 from dataclasses import dataclass
+from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
@@ -95,6 +96,9 @@ class ProfileBasics:
     default_budget_paise: int
     latitude: float
     longitude: float
+    address: str | None
+    latitude_decimal: Decimal
+    longitude_decimal: Decimal
 
 
 @dataclass(frozen=True)
@@ -102,12 +106,36 @@ class OrderableProfile(ProfileBasics):
     allergens: frozenset[str]
 
 
+@dataclass(frozen=True)
+class DeliveryDestination:
+    city: str
+    address: str | None
+    latitude: Decimal
+    longitude: Decimal
+
+
+def delivery_destination_from_profile(profile: ProfileBasics) -> DeliveryDestination:
+    """Build the destination snapshot from the same profile values already loaded."""
+    return DeliveryDestination(
+        city=profile.city,
+        address=profile.address,
+        latitude=profile.latitude_decimal,
+        longitude=profile.longitude_decimal,
+    )
+
+
 def _profile_inconsistent() -> CommerceError:
     return CommerceError(500, "PROFILE_INCONSISTENT", "Profile data is missing or inconsistent")
 
 
 def load_profile_basics(session: Session, user_id) -> ProfileBasics:
-    """Load validated profile fields without judging allergen resolution status."""
+    """Load validated profile fields without judging allergen resolution status.
+
+    This is one consistent profile-row snapshot used for budget, allergens and the
+    delivery destination. There is no profile-mutation endpoint today; a future
+    mutation endpoint must lock the user's profile row (FOR UPDATE) to serialize
+    against order preview/placement snapshots.
+    """
     profile = session.get(UserProfile, user_id)
     if profile is None:
         raise _profile_inconsistent()
@@ -121,10 +149,14 @@ def load_profile_basics(session: Session, user_id) -> ProfileBasics:
         or not profile.city.strip()
     ):
         raise _profile_inconsistent()
+    if profile.address is not None and not isinstance(profile.address, str):
+        raise _profile_inconsistent()
     try:
-        latitude = float(profile.latitude)
-        longitude = float(profile.longitude)
-    except (TypeError, ValueError):
+        latitude_decimal = Decimal(str(profile.latitude)).quantize(Decimal("0.000001"))
+        longitude_decimal = Decimal(str(profile.longitude)).quantize(Decimal("0.000001"))
+        latitude = float(latitude_decimal)
+        longitude = float(longitude_decimal)
+    except (TypeError, ValueError, ArithmeticError):
         raise _profile_inconsistent() from None
     return ProfileBasics(
         user_id=user_id,
@@ -133,6 +165,9 @@ def load_profile_basics(session: Session, user_id) -> ProfileBasics:
         default_budget_paise=int(profile.default_budget_paise),
         latitude=latitude,
         longitude=longitude,
+        address=profile.address,
+        latitude_decimal=latitude_decimal,
+        longitude_decimal=longitude_decimal,
     )
 
 
@@ -165,5 +200,8 @@ def load_orderable_profile(session: Session, user_id) -> OrderableProfile:
         default_budget_paise=basics.default_budget_paise,
         latitude=basics.latitude,
         longitude=basics.longitude,
+        address=basics.address,
+        latitude_decimal=basics.latitude_decimal,
+        longitude_decimal=basics.longitude_decimal,
         allergens=allergens,
     )

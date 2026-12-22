@@ -54,7 +54,7 @@ uv run --python 3.12 alembic -c backend/alembic.ini upgrade head
 
 This explicit command is separate from test execution. Pytest fixtures do not
 create databases or run migrations; they require the test database to already
-be at Alembic revision `0003`. Do not use an arbitrary URL override to target a
+be at Alembic revision `0004`. Do not use an arbitrary URL override to target a
 database.
 
 ## Test selections
