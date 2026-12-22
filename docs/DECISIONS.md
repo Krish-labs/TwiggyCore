@@ -54,3 +54,19 @@
   attempts also cause database writes. The counter can therefore exceed the
   configured allowed-request limit; only requests with a returned count at or
   below the limit are allowed.
+- **`GET /api/v1/me` allows valid unresolved allergens; ordering/readiness still fail closed.**
+  Registration and `POST /api/eval/token` accept and persist unknown allergens with
+  `resolution_status = "unresolved"` and no canonical matches, and `/api/v1/me` already
+  serializes `resolution_status` and `canonical` per entry. Calling
+  `require_resolved_allergens` inside `GET /api/v1/me` caused an unhandled `ValueError`
+  (HTTP 500), preventing users from inspecting which allergen needs resolution.
+  `/api/v1/me` now validates allergen-row consistency via `validate_allergen_records`
+  (still failing closed with HTTP 500 on inconsistent rows) and returns valid unresolved
+  entries with `resolution_status: "unresolved"` and `canonical: []`.
+  `require_resolved_allergens()` preserves its fail-closed behavior for unresolved and
+  inconsistent allergen rows while its implementation now delegates consistency checks to
+  `validate_allergen_records()`. `backend/app/services/menu.py` (`validate_profile` /
+  `get_candidate_dishes`) remains unchanged and continues to fail closed for
+  recommendation/ordering.
+  Alternative rejected: returning 409/422 from `/api/v1/me`, which hides the unresolved
+  entry from the user's own profile view and is not required by `docs/BRIEF.md`.

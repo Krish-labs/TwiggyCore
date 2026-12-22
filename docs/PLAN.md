@@ -46,12 +46,12 @@ Do stages in order, one branch and one session each. Tick boxes only when verifi
 
 ## Stage 2: Auth and profiles
 
-- [ ] Sign up, log in, hashed passwords, hashed tokens
-- [ ] Profile: address, diet, allergens, default budget
-- [ ] `POST /api/eval/token` per contract with deterministic per-city coordinates
-- [ ] Auth dependency that resolves user from the bearer token
-- [ ] Tests: invalid, missing and expired tokens; fresh user per eval-token call; cross-user isolation
-- [ ] README: how to get a test token
+- [x] Sign up, log in, hashed passwords, hashed tokens
+- [x] Profile: address, diet, allergens, default budget
+- [x] `POST /api/eval/token` per contract with deterministic per-city coordinates
+- [x] Auth dependency that resolves user from the bearer token
+- [x] Tests: invalid, missing and expired tokens; fresh user per eval-token call; cross-user isolation
+- [x] README: how to get a test token
 - [ ] **Deploy a skeleton now:** FastAPI health endpoint plus Postgres connection on the chosen host, so hosting problems show up early
 
 **Done when:** an eval token authenticates a protected endpoint.

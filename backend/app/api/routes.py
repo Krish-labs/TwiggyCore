@@ -25,7 +25,7 @@ from backend.app.services.profiles import (
     DIETS,
     normalize_city,
     persist_allergens,
-    require_resolved_allergens,
+    validate_allergen_records,
     validate_allergens,
 )
 
@@ -221,7 +221,10 @@ def logout(auth: AuthToken = Depends(current_auth), db: Session = Depends(get_db
 def me(auth: AuthToken = Depends(current_auth), db: Session = Depends(get_db)):
     user = db.get(User, auth.user_id)
     profile = user.profile
-    require_resolved_allergens(db, user.id)
+    try:
+        allergen_inputs = validate_allergen_records(db, user.id)
+    except ValueError:
+        raise HTTPException(500, "Inconsistent allergen profile") from None
     return {
         "id": str(user.id),
         "email": user.email,
@@ -235,7 +238,7 @@ def me(auth: AuthToken = Depends(current_auth), db: Session = Depends(get_db)):
                 "resolution_status": a.resolution_status,
                 "canonical": sorted(m.canonical_allergen for m in a.matches),
             }
-            for a in profile.allergen_inputs
+            for a in allergen_inputs
         ],
     }
 

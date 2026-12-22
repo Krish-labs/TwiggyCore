@@ -61,15 +61,25 @@ def persist_allergens(session: Session, user_id, values):
             session.add(UserProfileAllergenMatch(input_id=row.id, canonical_allergen=canonical))
 
 
-def require_resolved_allergens(session: Session, user_id):
-    inputs = session.query(UserProfileAllergenInput).filter_by(user_id=user_id).all()
+def validate_allergen_records(session: Session, user_id):
+    inputs = (
+        session.query(UserProfileAllergenInput)
+        .filter_by(user_id=user_id)
+        .order_by(UserProfileAllergenInput.input_ordinal)
+        .all()
+    )
     for row in inputs:
         actual = {m.canonical_allergen for m in row.matches}
         if row.resolution_status == "unresolved" and actual:
             raise ValueError("inconsistent allergen profile")
         if row.resolution_status == "resolved" and not actual:
             raise ValueError("inconsistent allergen profile")
+        if row.resolution_status not in ("resolved", "unresolved") or not actual <= CANONICAL:
+            raise ValueError("inconsistent allergen profile")
+    return inputs
+
+
+def require_resolved_allergens(session: Session, user_id):
+    for row in validate_allergen_records(session, user_id):
         if row.resolution_status == "unresolved":
             raise ValueError("unresolved profile allergen must be resolved")
-        if row.resolution_status != "resolved" or not actual <= CANONICAL:
-            raise ValueError("inconsistent allergen profile")

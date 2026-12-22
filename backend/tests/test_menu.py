@@ -125,6 +125,11 @@ def test_invalid_profile_allergen():
         validate_profile({"diet": "veg", "allergens": ["peanuts"]})
 
 
+def test_get_candidate_dishes_fails_closed_for_unresolved_allergen(menu_data, session):
+    with pytest.raises(ValueError, match="unknown profile allergen"):
+        get_candidate_dishes(session, {"diet": "veg", "allergens": ["unknown-food"]}, NOW)
+
+
 def test_cross_midnight_availability(menu_data, session):
     now = datetime(2026, 12, 21, 23, 30)
     rows = get_candidate_dishes(session, {"diet": "veg", "allergens": []}, now)

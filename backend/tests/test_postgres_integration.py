@@ -566,3 +566,177 @@ def test_profile_readiness_fails_closed_for_unresolved_or_inconsistent_allergens
     postgres_session.delete(unresolved)
     postgres_session.flush()
     require_resolved_allergens(postgres_session, user_id)
+
+
+@pytest.mark.postgres
+def test_me_returns_profile_with_unresolved_allergens_while_readiness_fails_closed(
+    postgres_client, postgres_session
+):
+    email = f"unresolved-me-{uuid.uuid4()}@example.invalid"
+    payload = registration_payload(email)
+    payload["allergens"] = ["milk", "mystery", "nuts"]
+    register_res = postgres_client.post("/api/v1/auth/register", json=payload)
+    assert register_res.status_code == 201
+    user_id = uuid.UUID(register_res.json()["id"])
+    login_res = postgres_client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": payload["password"]},
+    )
+    assert login_res.status_code == 200
+    token = login_res.json()["token"]
+
+    me_res = postgres_client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"})
+    assert me_res.status_code == 200
+    body = me_res.json()
+    assert body["id"] == str(user_id)
+    assert body["email"] == email
+    assert body["allergens"] == [
+        {"raw_value": "milk", "resolution_status": "resolved", "canonical": ["dairy"]},
+        {"raw_value": "mystery", "resolution_status": "unresolved", "canonical": []},
+        {"raw_value": "nuts", "resolution_status": "resolved", "canonical": ["peanut", "tree_nut"]},
+    ]
+    with pytest.raises(ValueError, match="unresolved profile allergen"):
+        require_resolved_allergens(postgres_session, user_id)
+
+    eval_res = postgres_client.post(
+        "/api/eval/token",
+        json={"diet": "veg", "allergens": ["unknown-seed"], "city": "Pune", "budget": 500},
+    )
+    assert eval_res.status_code == 200
+    eval_token = eval_res.json()["token"]
+    eval_me = postgres_client.get("/api/v1/me", headers={"Authorization": f"Bearer {eval_token}"})
+    assert eval_me.status_code == 200
+    assert eval_me.json()["allergens"] == [
+        {"raw_value": "unknown-seed", "resolution_status": "unresolved", "canonical": []}
+    ]
+    eval_record = (
+        postgres_session.query(AuthToken).filter_by(token_hash=token_hash(eval_token)).one()
+    )
+    with pytest.raises(ValueError, match="unresolved profile allergen"):
+        require_resolved_allergens(postgres_session, eval_record.user_id)
+
+
+@pytest.mark.postgres
+def test_me_fails_closed_for_inconsistent_allergen_rows(postgres_client, postgres_session):
+    email = f"inconsistent-me-{uuid.uuid4()}@example.invalid"
+    payload = registration_payload(email)
+    payload["allergens"] = ["mystery"]
+    register_res = postgres_client.post("/api/v1/auth/register", json=payload)
+    assert register_res.status_code == 201
+    user_id = uuid.UUID(register_res.json()["id"])
+    token = postgres_client.post(
+        "/api/v1/auth/login",
+        json={"email": email, "password": payload["password"]},
+    ).json()["token"]
+
+    row = postgres_session.query(UserProfileAllergenInput).filter_by(user_id=user_id).one()
+    row.resolution_status = "resolved"
+    postgres_session.flush()
+    assert (
+        postgres_client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"}).status_code
+        == 500
+    )
+
+    postgres_session.add(UserProfileAllergenMatch(input_id=row.id, canonical_allergen="dairy"))
+    row.resolution_status = "unresolved"
+    postgres_session.flush()
+    postgres_session.expire(row, ["matches"])
+    assert (
+        postgres_client.get("/api/v1/me", headers={"Authorization": f"Bearer {token}"}).status_code
+        == 500
+    )
+
+
+@pytest.mark.postgres
+def test_login_normalizes_email_blocks_disabled_account_and_logout_rejects_revoked_token(
+    postgres_client, postgres_session
+):
+    email = f"auth-edge-{uuid.uuid4()}@example.invalid"
+    payload = registration_payload(email)
+    assert postgres_client.post("/api/v1/auth/register", json=payload).status_code == 201
+
+    login_res = postgres_client.post(
+        "/api/v1/auth/login",
+        json={"email": f"  {email.upper()}  ", "password": payload["password"]},
+    )
+    assert login_res.status_code == 200
+    token = login_res.json()["token"]
+
+    assert (
+        postgres_client.post(
+            "/api/v1/auth/logout", headers={"Authorization": f"Bearer {token}"}
+        ).status_code
+        == 204
+    )
+    record = postgres_session.query(AuthToken).filter_by(token_hash=token_hash(token)).one()
+    assert record.revoked_at is not None
+    assert (
+        postgres_client.post(
+            "/api/v1/auth/logout", headers={"Authorization": f"Bearer {token}"}
+        ).status_code
+        == 401
+    )
+    assert postgres_client.post("/api/v1/auth/logout").status_code == 401
+
+    user = postgres_session.query(User).filter_by(email=email).one()
+    user.account_status = "disabled"
+    postgres_session.commit()
+    disabled_login = postgres_client.post(
+        "/api/v1/auth/login", json={"email": email, "password": payload["password"]}
+    )
+    assert disabled_login.status_code == 401
+    assert disabled_login.json() == {"detail": "Invalid email or password"}
+
+
+@pytest.mark.postgres
+def test_http_endpoints_enforce_rate_limits_and_ignore_forwarded_for(postgres_client, monkeypatch):
+    from backend.app.core.config import settings
+
+    monkeypatch.setattr(settings, "eval_rate_limit", 2)
+    monkeypatch.setattr(settings, "auth_rate_limit", 2)
+
+    eval_payload = {"diet": "veg", "allergens": [], "city": "Pune", "budget": 500}
+    assert (
+        postgres_client.post(
+            "/api/eval/token", json=eval_payload, headers={"X-Forwarded-For": "203.0.113.1"}
+        ).status_code
+        == 200
+    )
+    assert (
+        postgres_client.post(
+            "/api/eval/token", json=eval_payload, headers={"X-Forwarded-For": "203.0.113.2"}
+        ).status_code
+        == 200
+    )
+    assert (
+        postgres_client.post(
+            "/api/eval/token", json=eval_payload, headers={"X-Forwarded-For": "203.0.113.3"}
+        ).status_code
+        == 429
+    )
+
+    email = f"rl-{uuid.uuid4()}@example.invalid"
+    assert (
+        postgres_client.post(
+            "/api/v1/auth/register",
+            json=registration_payload(email),
+            headers={"X-Forwarded-For": "203.0.113.1"},
+        ).status_code
+        == 201
+    )
+    assert (
+        postgres_client.post(
+            "/api/v1/auth/login",
+            json={"email": email, "password": "wrong-password"},
+            headers={"X-Forwarded-For": "203.0.113.2"},
+        ).status_code
+        == 401
+    )
+    assert (
+        postgres_client.post(
+            "/api/v1/auth/login",
+            json={"email": email, "password": "wrong-password"},
+            headers={"X-Forwarded-For": "203.0.113.3"},
+        ).status_code
+        == 429
+    )
