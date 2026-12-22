@@ -58,3 +58,17 @@ services as the REST API), money in integer paise, supplied dataset IDs preserve
 - Menu candidate queries with diet/allergen/availability filters (`backend/app/services/menu.py`)
 - Tests: `python -m pytest backend/tests` (19 passed as of 2026-12-21)
 - Dataset report: `docs/data_report.md`
+
+## Getting a test token
+
+With the server running locally:
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/eval/token \
+  -H 'Content-Type: application/json' \
+  -d '{"diet": "nonveg", "allergens": [], "city": "Bengaluru", "budget": 500}'
+```
+
+The response is `{"token": "..."}`. Each call creates a new user.
+`budget` is in rupees, `address` is optional, and unknown fields are rejected.
+Send the token as `Authorization: Bearer <token>`. Do not commit or share tokens.
