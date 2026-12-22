@@ -3,6 +3,6 @@
 - 2026-12-22: Stage 2 pre-deployment review and closeout documentation:
   - **Gemini:** Performed the current Stage 2 review and implementation changes (`backend/app/services/profiles.py`, `backend/app/api/routes.py`), added regression tests (`backend/tests/test_postgres_integration.py`, `backend/tests/test_menu.py`), updated `docs/DECISIONS.md`, `docs/PLAN.md`, and `docs/AI_USAGE.md`, and ran the reported test/lint checks (63 passed, 0 failed with `-m "not postgres"`; 25 passed, 0 failed with `-m postgres` on `twiggy_genie_test`; `ruff check backend` and `ruff format --check` clean).
   - **ChatGPT:** Provided engineering guidance, review prompts, and code-diff assessments.
-  - **Claude:** Reviewed the closeout plan and recommended verification/documentation improvements; did not independently inspect the code diff.
-  - **Codex:** Used earlier in project development; specific Stage 2 contributions are unconfirmed and require human confirmation before recording details.
+  - **Claude:** Reviewed reports and selected code and diffs, wrote prompts and a window-boundary test sketch, supplied README token instructions and Git/database commands; did not review the full allergen-fix diff.
+  - **Codex:** Wrote PostgreSQL integration tests, test-database safety checks and the testing guide, and made Stage 2 commit 3baabc9.
   - Human changes: review verification reported; no code edits noted.
