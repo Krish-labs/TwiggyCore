@@ -1,0 +1,75 @@
+import unicodedata
+
+from sqlalchemy.orm import Session
+
+from backend.app.models import UserProfileAllergenInput, UserProfileAllergenMatch
+
+ALIASES = {"milk": ("dairy",), "eggs": ("egg",), "nuts": ("peanut", "tree_nut")}
+CANONICAL = {"dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish"}
+CITIES = ("Pune", "Mumbai", "Bengaluru", "Delhi", "Hyderabad", "Chennai")
+CITY_ALIASES = {"bangalore": "bengaluru"}
+CITY_COORDINATES = {
+    "Pune": (18.511590, 73.874473),
+    "Mumbai": (19.058968, 72.878222),
+    "Bengaluru": (12.968014, 77.587095),
+    "Delhi": (28.622484, 77.214566),
+    "Hyderabad": (17.389228, 78.480360),
+    "Chennai": (13.068930, 80.274672),
+}
+DIETS = {"veg", "jain", "eggetarian", "nonveg"}
+
+
+def normalize_city(value: str) -> str:
+    key = " ".join(value.split()).casefold()
+    key = CITY_ALIASES.get(key, key)
+    for city in CITIES:
+        if key == city.casefold():
+            return city
+    raise ValueError(f"Unsupported city. Supported cities: {', '.join(CITIES)}")
+
+
+def normalize_allergen(value: str) -> tuple[str, tuple[str, ...], str]:
+    normalized = unicodedata.normalize("NFKC", value).strip().casefold()
+    normalized = "_".join(normalized.replace("-", "_").split())
+    matches = ALIASES.get(normalized, (normalized,) if normalized in CANONICAL else ())
+    return normalized, matches, "resolved" if matches else "unresolved"
+
+
+def validate_allergens(values):
+    if not isinstance(values, list):
+        raise ValueError("allergens must be a list")
+    result = []
+    for value in values:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("allergen entries must be non-empty strings")
+        result.append((value, *normalize_allergen(value)))
+    return result
+
+
+def persist_allergens(session: Session, user_id, values):
+    for ordinal, (raw, normalized, matches, status) in enumerate(validate_allergens(values)):
+        row = UserProfileAllergenInput(
+            user_id=user_id,
+            raw_value=raw,
+            normalized_value=normalized,
+            resolution_status=status,
+            input_ordinal=ordinal,
+        )
+        session.add(row)
+        session.flush()
+        for canonical in matches:
+            session.add(UserProfileAllergenMatch(input_id=row.id, canonical_allergen=canonical))
+
+
+def require_resolved_allergens(session: Session, user_id):
+    inputs = session.query(UserProfileAllergenInput).filter_by(user_id=user_id).all()
+    for row in inputs:
+        actual = {m.canonical_allergen for m in row.matches}
+        if row.resolution_status == "unresolved" and actual:
+            raise ValueError("inconsistent allergen profile")
+        if row.resolution_status == "resolved" and not actual:
+            raise ValueError("inconsistent allergen profile")
+        if row.resolution_status == "unresolved":
+            raise ValueError("unresolved profile allergen must be resolved")
+        if row.resolution_status != "resolved" or not actual <= CANONICAL:
+            raise ValueError("inconsistent allergen profile")

@@ -45,3 +45,12 @@
   never used for address, restaurant selection, pricing or confirmation logic.
 - **Dependencies.** `psycopg2-binary` was added to `backend/requirements.txt` to connect
   SQLAlchemy to PostgreSQL (SQLAlchemy, alembic and pytest were already installed).
+
+## Stage 2
+
+- **Rate-limit attempts are all counted.** Every request increments the atomic
+  PostgreSQL counter, including requests rejected after the configured limit is
+  exceeded. This preserves visibility into repeated retries, but rejected
+  attempts also cause database writes. The counter can therefore exceed the
+  configured allowed-request limit; only requests with a returned count at or
+  below the limit are allowed.

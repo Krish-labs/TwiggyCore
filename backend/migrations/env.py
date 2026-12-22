@@ -8,17 +8,25 @@ from sqlalchemy import engine_from_config, pool
 # Make the repository root importable so `backend.app.models` resolves.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from backend.app.models import Base  # noqa: E402
+from backend.app.core.db_urls import validate_test_database_urls  # noqa: E402
+from backend.app.models import Base  # noqa: E402,F401
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Allow DATABASE_URL to override the URL from alembic.ini.
-db_url = os.environ.get("DATABASE_URL")
-if db_url:
-    config.set_main_option("sqlalchemy.url", db_url)
+target = os.environ.get("MIGRATION_TARGET")
+if target == "development":
+    db_url = os.environ.get("DATABASE_URL")
+    if not db_url:
+        raise RuntimeError("DATABASE_URL is required for development migrations")
+elif target == "test":
+    db_url = os.environ.get("TEST_DATABASE_URL")
+    validate_test_database_urls(os.environ.get("DATABASE_URL"), db_url)
+else:
+    raise RuntimeError("MIGRATION_TARGET must be explicitly set to development or test")
+config.set_main_option("sqlalchemy.url", db_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 
@@ -26,7 +34,12 @@ target_metadata = Base.metadata
 def run_migrations_offline() -> None:
     """Run migrations in 'offline' mode."""
     url = config.get_main_option("sqlalchemy.url")
-    context.configure(url=url, target_metadata=target_metadata, literal_binds=True, dialect_opts={"paramstyle": "named"})
+    context.configure(
+        url=url,
+        target_metadata=target_metadata,
+        literal_binds=True,
+        dialect_opts={"paramstyle": "named"},
+    )
     with context.begin_transaction():
         context.run_migrations()
 

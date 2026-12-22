@@ -1,0 +1,110 @@
+# PostgreSQL development and test databases
+
+The application uses `DATABASE_URL`. PostgreSQL integration tests use only the
+separate database in `TEST_DATABASE_URL`; the application must never select that
+setting as a fallback. Keep the test database separate because the PostgreSQL
+tests include committed writes (notably the concurrent rate-limit test).
+
+## Local configuration
+
+Use placeholders in shell configuration and replace them locally. Do not commit
+real credentials. Passwordless URLs work only when the local PostgreSQL access
+rules permit the selected account to connect without a password.
+
+```sh
+export DATABASE_URL='postgresql+psycopg2://YOUR_POSTGRES_USER@127.0.0.1:5432/twiggy_genie'
+export TEST_DATABASE_URL='postgresql+psycopg2://YOUR_POSTGRES_USER@127.0.0.1:5432/twiggy_genie_test'
+```
+
+If a password is required, include a URL-encoded password in each URL locally.
+Do not put an actual password in documentation, shell history, or committed files.
+
+Check PostgreSQL and create the test database only when it is absent:
+
+```sh
+pg_isready -h 127.0.0.1 -p 5432
+export PGUSER='YOUR_POSTGRES_USER'
+if psql -h 127.0.0.1 -p 5432 -d postgres -Atqc \
+  "SELECT 1 FROM pg_database WHERE datname = 'twiggy_genie_test'" | grep -qx 1; then
+  echo 'twiggy_genie_test already exists'
+else
+  createdb -h 127.0.0.1 -p 5432 twiggy_genie_test
+fi
+psql -h 127.0.0.1 -p 5432 -d twiggy_genie_test -Atqc \
+  'SELECT current_database(), inet_server_addr(), inet_server_port()'
+```
+
+## Migrations
+
+Alembic requires an explicit `MIGRATION_TARGET`. For the test database, the
+target is `test`; Alembic selects `TEST_DATABASE_URL` only after validating that
+it is PostgreSQL with the supported driver, has a valid host and port, is named
+exactly `twiggy_genie_test`, and differs from the parsed `DATABASE_URL` target.
+There is no fallback to the development URL.
+
+After confirming the environment variables point to the intended databases,
+apply the migrations to the test database with:
+
+```sh
+MIGRATION_TARGET=test \
+DATABASE_URL="$DATABASE_URL" \
+TEST_DATABASE_URL="$TEST_DATABASE_URL" \
+uv run --python 3.12 alembic -c backend/alembic.ini upgrade head
+```
+
+This explicit command is separate from test execution. Pytest fixtures do not
+create databases or run migrations; they require the test database to already
+be at Alembic revision `0002`. Do not use an arbitrary URL override to target a
+database.
+
+## Test selections
+
+Run non-PostgreSQL tests without connecting to PostgreSQL:
+
+```sh
+uv run --python 3.12 pytest backend/tests -m "not postgres"
+```
+
+Run the PostgreSQL integration suite with both database variables configured:
+
+```sh
+uv run --python 3.12 pytest backend/tests -m postgres -vv
+```
+
+Explicit PostgreSQL selection without `TEST_DATABASE_URL` fails during
+collection. The test fixture validates the configured URL before connecting,
+then checks the actual connected database name, host, port, and Alembic revision
+before yielding an engine. It never falls back to `DATABASE_URL`.
+
+## Transaction and concurrency fixture behavior
+
+Most PostgreSQL integration tests use an outer transaction and a SQLAlchemy
+session configured with `join_transaction_mode="create_savepoint"`. If
+application code calls `Session.commit()`, it releases the session savepoint;
+the fixture's outer transaction remains open and is rolled back at teardown.
+The rollback probe checks from a separate connection that a test-created user
+was not made visible by the application commit. The fixture does not drop,
+truncate, reset, create, or migrate the database.
+
+The rate-limit concurrency test intentionally uses a different pattern. Each
+worker gets its own engine-managed session and makes a real commit so concurrent
+PostgreSQL upserts contend on the same counter. Its unique endpoint and hashed
+synthetic client identity scope the counter. A `finally` cleanup deletes only
+that run's matching endpoint and client hash. The fixed test clock keeps all
+workers in one rate-limit window, while a start barrier and database statement
+timeout bound worker waits. If the test process is forcibly terminated before
+its `finally` block executes, its uniquely identified counter row could remain;
+the test does not perform broad cleanup.
+
+## Database-enforced profile gaps
+
+Two profile invariants are not enforced by the database schema:
+
+- Allergen match consistency is not a database constraint. The database does
+  not require a `resolved` allergen input to have at least one canonical match,
+  or an `unresolved` input to have zero matches. Profile-readiness service logic
+  checks these relationships and fails closed when it encounters inconsistent
+  rows, but direct database writes can still create them.
+- The profile `city` column has no database check restricting values to the six
+  supported cities. API validation normalizes and rejects unsupported cities;
+  direct database writes are not constrained to that list.
