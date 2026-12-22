@@ -1,0 +1,16 @@
+.env
+.env.*
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+data/
+docs/
+backend/tests/
+backend/scripts/
+backend/migrations/
+backend/alembic.ini
+backend/requirements.txt

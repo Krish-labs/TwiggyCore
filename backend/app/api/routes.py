@@ -105,13 +105,28 @@ def _new_token(db, user, hours):
     return raw
 
 
-def _rate_limit(db: Session, request: Request, endpoint: str, limit: int):
+def _client_key(request: Request) -> str:
+    if settings.trusted_proxy_provider == "vercel":
+        # Only trust Vercel-managed headers when explicitly deployed behind Vercel Edge.
+        # Prefer x-vercel-forwarded-for because it resists upstream proxy overwrites.
+        raw = request.headers.get("x-vercel-forwarded-for")
+        if raw is None:
+            raw = request.headers.get("x-real-ip")
+        if raw is not None:
+            candidate = raw.split(",")[-1].strip()
+            try:
+                return str(ipaddress.ip_address(candidate))
+            except ValueError:
+                pass
     peer = request.client.host if request.client else "unknown"
-    # Forwarded headers are deliberately ignored; there is no trusted-proxy config yet.
     try:
-        client_key = str(ipaddress.ip_address(peer))
+        return str(ipaddress.ip_address(peer))
     except ValueError:
-        client_key = peer
+        return peer
+
+
+def _rate_limit(db: Session, request: Request, endpoint: str, limit: int):
+    client_key = _client_key(request)
     key_hash = hmac.new(
         settings.rate_limit_hmac_secret.encode(), client_key.encode(), hashlib.sha256
     ).hexdigest()
