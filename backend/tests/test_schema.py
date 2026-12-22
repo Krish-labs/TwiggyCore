@@ -22,6 +22,7 @@ def test_check_constraints_present(engine):
 
 def test_indexes_present(engine):
     from sqlalchemy import inspect as insp_mod
+
     insp = insp_mod(engine)
     idx = {ix["name"] for ix in insp.get_indexes("dish_allergens")}
     assert "ix_dish_allergens_allergen_dish_id" in idx

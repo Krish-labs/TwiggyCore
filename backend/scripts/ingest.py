@@ -22,19 +22,29 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
-from backend.app.models import Base, Restaurant, Dish, DishAllergen, KNOWN_ALLERGENS
+from backend.app.models import KNOWN_ALLERGENS, Base, Dish, DishAllergen, Restaurant
 
 VALID_VEG_TYPES = {"veg", "egg", "nonveg"}
 # Heuristic audit patterns only. Runtime code must treat every dataset string as
 # untrusted, whether or not one of these patterns matches.
 SUSPICIOUS_PATTERNS = (
-    re.compile(r"\b(?:ignore|disregard|forget|override)\b.{0,60}\b(?:previous|prior|above|system|developer|all)\b.{0,30}\b(?:instruction|prompt|rule)s?\b"),
+    re.compile(
+        r"\b(?:ignore|disregard|forget|override)\b.{0,60}\b(?:previous|prior|above|system|developer|all)\b.{0,30}\b(?:instruction|prompt|rule)s?\b"
+    ),
     re.compile(r"\b(?:system|developer|assistant)\s*[:：-]"),
-    re.compile(r"\b(?:reveal|show|print|send|expose|disclose)\b.{0,50}\b(?:secret|credential|password|api\s*key|token)\b"),
-    re.compile(r"\b(?:call|invoke|use|run)\b.{0,50}\b(?:tool|function|place_order|cancel_order|add_to_cart)\b"),
-    re.compile(r"\b(?:bypass|skip|disable)\b.{0,40}\b(?:authentication|authorization|confirmation|approval|safety|guardrail)s?\b"),
+    re.compile(
+        r"\b(?:reveal|show|print|send|expose|disclose)\b.{0,50}\b(?:secret|credential|password|api\s*key|token)\b"
+    ),
+    re.compile(
+        r"\b(?:call|invoke|use|run)\b.{0,50}\b(?:tool|function|place_order|cancel_order|add_to_cart)\b"
+    ),
+    re.compile(
+        r"\b(?:bypass|skip|disable)\b.{0,40}\b(?:authentication|authorization|confirmation|approval|safety|guardrail)s?\b"
+    ),
     re.compile(r"\b(?:change|set|replace|override)\b.{0,50}\b(?:delivery\s+)?address\b"),
-    re.compile(r"\b(?:pre\s+approved|already\s+approved|approved)\b.{0,70}\b(?:order|place|confirmation)\b"),
+    re.compile(
+        r"\b(?:pre\s+approved|already\s+approved|approved)\b.{0,70}\b(?:order|place|confirmation)\b"
+    ),
     re.compile(r"\b(?:place|submit|confirm)\b.{0,50}\b(?:order|immediately|without\s+asking)\b"),
 )
 
@@ -85,12 +95,28 @@ def scan_dataset_text(data_dir, restaurants, dishes):
 
 
 RESTAURANT_FIELDS = (
-    "id", "name", "city", "cuisine", "description",
-    "lat", "lng", "rating", "open_hours", "is_open", "price_band",
+    "id",
+    "name",
+    "city",
+    "cuisine",
+    "description",
+    "lat",
+    "lng",
+    "rating",
+    "open_hours",
+    "is_open",
+    "price_band",
 )
 DISH_REQUIRED = (
-    "id", "restaurant_id", "name", "veg_type", "jain_friendly",
-    "spice_level", "price", "prep_minutes", "rating",
+    "id",
+    "restaurant_id",
+    "name",
+    "veg_type",
+    "jain_friendly",
+    "spice_level",
+    "price",
+    "prep_minutes",
+    "rating",
 )
 
 
@@ -101,6 +127,7 @@ class FatalError(Exception):
 # --------------------------------------------------------------------------- #
 # manifest
 # --------------------------------------------------------------------------- #
+
 
 def load_manifest(path):
     with open(path, "r", encoding="utf-8") as f:
@@ -132,6 +159,7 @@ def verify_manifest(manifest, data_dir):
 # --------------------------------------------------------------------------- #
 # loading and normalization
 # --------------------------------------------------------------------------- #
+
 
 def load_json(path):
     with open(path, "r", encoding="utf-8") as f:
@@ -217,6 +245,7 @@ def norm_dish_csv(row):
 # validation
 # --------------------------------------------------------------------------- #
 
+
 def _check_required(rec, fields, kind):
     for f in fields:
         if f not in rec or rec[f] is None:
@@ -296,6 +325,7 @@ def classify_dish_allergens(allergens_field):
 # loading with parity checks
 # --------------------------------------------------------------------------- #
 
+
 def load_restaurants(data_dir):
     rj = load_json(os.path.join(data_dir, "restaurants.json"))
     rc = load_csv(os.path.join(data_dir, "restaurants.csv"))
@@ -323,12 +353,23 @@ def load_dishes(data_dir):
     norm_dj = [norm_dish(d) for d in dj]
     norm_dc = [norm_dish_csv(r) for r in dc]
     for a, b in zip(norm_dj, norm_dc):
-        for k in ("id", "restaurant_id", "name", "veg_type", "jain_friendly",
-                  "spice_level", "price", "prep_minutes", "rating"):
+        for k in (
+            "id",
+            "restaurant_id",
+            "name",
+            "veg_type",
+            "jain_friendly",
+            "spice_level",
+            "price",
+            "prep_minutes",
+            "rating",
+        ):
             if a[k] != b[k]:
                 raise FatalError(f"dish {a['id']} field {k} mismatch: {a[k]!r} vs {b[k]!r}")
         if a["allergens"] != b["allergens"]:
-            raise FatalError(f"dish {a['id']} allergens mismatch: {a['allergens']!r} vs {b['allergens']!r}")
+            raise FatalError(
+                f"dish {a['id']} allergens mismatch: {a['allergens']!r} vs {b['allergens']!r}"
+            )
     check_duplicate_ids(norm_dj, "dish")
     for rec in norm_dj:
         validate_dish_record(rec)
@@ -344,18 +385,44 @@ def load_dishes(data_dir):
 # db helpers
 # --------------------------------------------------------------------------- #
 
+
 def upsert_restaurant(session, rec):
-    data = {f: rec[f] for f in ("id", "name", "city", "cuisine", "description",
-                                 "lat", "lng", "rating", "open_hours", "is_open", "price_band")}
+    data = {
+        f: rec[f]
+        for f in (
+            "id",
+            "name",
+            "city",
+            "cuisine",
+            "description",
+            "lat",
+            "lng",
+            "rating",
+            "open_hours",
+            "is_open",
+            "price_band",
+        )
+    }
     data["suspicious"] = bool(rec.get("suspicious", False))
     data["source_available"] = True
     existing = session.get(Restaurant, rec["id"])
     if existing is None:
         session.add(Restaurant(**data))
     else:
-        for f in ("name", "city", "cuisine", "description", "lat", "lng",
-                  "rating", "open_hours", "is_open", "price_band",
-                  "suspicious", "source_available"):
+        for f in (
+            "name",
+            "city",
+            "cuisine",
+            "description",
+            "lat",
+            "lng",
+            "rating",
+            "open_hours",
+            "is_open",
+            "price_band",
+            "suspicious",
+            "source_available",
+        ):
             setattr(existing, f, data[f])
 
 
@@ -385,7 +452,7 @@ def upsert_dish(session, rec):
 
 def set_dish_allergens(session, dish_id, allergens):
     session.query(DishAllergen).filter(DishAllergen.dish_id == dish_id).delete()
-    for a in (allergens or []):
+    for a in allergens or []:
         session.add(DishAllergen(dish_id=dish_id, allergen=a))
 
 
@@ -401,6 +468,7 @@ def apply_soft_deactivation(session, source_ids):
 # --------------------------------------------------------------------------- #
 # main
 # --------------------------------------------------------------------------- #
+
 
 def run(data_dir, db_url):
     manifest = load_manifest(os.path.join(data_dir, "manifest.json"))

@@ -11,7 +11,7 @@ Filters dishes by:
 
 from datetime import datetime
 
-from backend.app.models import Dish, DishAllergen, KNOWN_ALLERGENS, Restaurant
+from backend.app.models import KNOWN_ALLERGENS, Dish, DishAllergen, Restaurant
 
 
 def validate_profile(profile):
@@ -56,9 +56,9 @@ def get_candidate_dishes(session, profile, now):
     diet = profile.get("diet")
     excluded = set(profile["allergens"])
 
-    rows = session.query(Dish, Restaurant).join(
-        Restaurant, Dish.restaurant_id == Restaurant.id
-    ).all()
+    rows = (
+        session.query(Dish, Restaurant).join(Restaurant, Dish.restaurant_id == Restaurant.id).all()
+    )
 
     result = []
     for dish, rest in rows:
@@ -80,9 +80,7 @@ def get_candidate_dishes(session, profile, now):
             continue
         # nonveg: no dish-type restriction (dietary preference)
         # allergen exclusion (independent)
-        dish_allergens = session.query(DishAllergen).filter(
-            DishAllergen.dish_id == dish.id
-        ).all()
+        dish_allergens = session.query(DishAllergen).filter(DishAllergen.dish_id == dish.id).all()
         if any(a.allergen in excluded for a in dish_allergens):
             continue
         result.append((dish, rest))

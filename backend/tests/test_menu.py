@@ -6,32 +6,60 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 import pytest
 
-from backend.app.models import Restaurant, Dish, DishAllergen
+from backend.app.models import Dish, DishAllergen, Restaurant
 from backend.app.services.menu import get_candidate_dishes, parse_open_hours, validate_profile
 
 
 def add_restaurant(session, rid, city="Bengaluru", open_hours="10:00-23:00", is_open=True):
     r = Restaurant(
-        id=rid, name=rid, city=city, cuisine="Test", description="d",
-        lat=13.0, lng=77.0, rating=4.0, open_hours=open_hours,
-        is_open=is_open, price_band=1, suspicious=False, source_available=True,
+        id=rid,
+        name=rid,
+        city=city,
+        cuisine="Test",
+        description="d",
+        lat=13.0,
+        lng=77.0,
+        rating=4.0,
+        open_hours=open_hours,
+        is_open=is_open,
+        price_band=1,
+        suspicious=False,
+        source_available=True,
     )
     session.add(r)
     return r
 
 
-def add_dish(session, did, rid, veg_type="veg", jain_friendly=False, allergens=None,
-             is_quarantined=False, source_available=True, price=100, prep=10, rating=4.0, spice=1):
+def add_dish(
+    session,
+    did,
+    rid,
+    veg_type="veg",
+    jain_friendly=False,
+    allergens=None,
+    is_quarantined=False,
+    source_available=True,
+    price=100,
+    prep=10,
+    rating=4.0,
+    spice=1,
+):
     d = Dish(
-        id=did, restaurant_id=rid, name=did, veg_type=veg_type,
-        jain_friendly=jain_friendly, spice_level=spice,
-        price_paise=price * 100, prep_minutes=prep, rating=rating,
+        id=did,
+        restaurant_id=rid,
+        name=did,
+        veg_type=veg_type,
+        jain_friendly=jain_friendly,
+        spice_level=spice,
+        price_paise=price * 100,
+        prep_minutes=prep,
+        rating=rating,
         is_quarantined=is_quarantined,
         quarantine_reason="test" if is_quarantined else None,
         source_available=source_available,
     )
     session.add(d)
-    for a in (allergens or []):
+    for a in allergens or []:
         session.add(DishAllergen(dish_id=did, allergen=a))
     return d
 

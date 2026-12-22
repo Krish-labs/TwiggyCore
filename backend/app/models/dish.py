@@ -1,5 +1,4 @@
-from sqlalchemy import Boolean, CheckConstraint, Column, Float, Integer, String
-from sqlalchemy import ForeignKey
+from sqlalchemy import Boolean, CheckConstraint, Column, Float, ForeignKey, Integer, String
 
 from .base import Base
 
