@@ -280,6 +280,29 @@ def test_suspicious_flags(db_file):
         engine.dispose()
 
 
+def test_restaurant_validation_rejects_malformed_open_hours():
+    from backend.scripts.ingest import FatalError, validate_restaurant_record
+
+    record = {
+        "id": "R999",
+        "name": "Open Hours",
+        "city": "Bengaluru",
+        "cuisine": "South Indian",
+        "description": "A test restaurant description.",
+        "lat": 12.98,
+        "lng": 77.60,
+        "rating": 4.0,
+        "open_hours": "10:00-23:00",
+        "is_open": True,
+        "price_band": 2,
+    }
+    validate_restaurant_record(record)
+    for bad in ("10:00", "10:00-25:99", "not-hours", "10:00-23:00-01:00"):
+        mutated = dict(record, open_hours=bad)
+        with pytest.raises(FatalError, match="bad open_hours"):
+            validate_restaurant_record(mutated)
+
+
 def test_soft_deactivation_restore(session):
     from backend.scripts.ingest import apply_soft_deactivation, upsert_restaurant
 

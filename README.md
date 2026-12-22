@@ -59,6 +59,60 @@ services as the REST API), money in integer paise, supplied dataset IDs preserve
 - Tests: `python -m pytest backend/tests` (19 passed as of 2026-12-21)
 - Dataset report: `docs/data_report.md`
 
+## Stage 3 status — commerce API and carts
+
+Migration `0003` (local test database required at `0003` for PostgreSQL tests) adds
+`carts` and `cart_items`. Guardrails live in `backend/app/services/` so the future MCP
+server can share them; the REST routes are thin wrappers. All money is integer paise;
+cart prices and totals are recomputed from the database.
+
+| Method | Path | Notes |
+|---|---|---|
+| `GET` | `/api/v1/restaurants` | Filters: `cuisine`, `vegetarian`, `max_price_band` (1-4), `min_rating` (0-5), `max_eta_minutes` (>=1). Scoped to the profile city. |
+| `GET` | `/api/v1/restaurants/{restaurant_id}/menu` | Diet/allergen-filtered menu. Closed restaurants (including malformed hours: `invalid_open_hours`) return 200 with `accepting_orders=false`; missing/unavailable ones return 404. |
+| `GET` | `/api/v1/cart` | View the authenticated user's cart (allowed with unresolved allergens). |
+| `POST` | `/api/v1/cart/items` | Body `{"dish_id":"D0001","quantity":1}`; adding an existing dish increments it. |
+| `PATCH` | `/api/v1/cart/items/{dish_id}` | Body `{"quantity":2}` sets the absolute quantity (1-99). |
+| `DELETE` | `/api/v1/cart/items/{dish_id}` | Remove an item; removing the last item deletes the cart. |
+
+All six endpoints require `Authorization: Bearer <token>`. New-endpoint errors use
+`{"detail": {"code", "message", "details"}}` (for example `PROFILE_ALLERGEN_UNRESOLVED`,
+`RESTAURANT_CLOSED`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `CART_RESTAURANT_MISMATCH`,
+`BUDGET_EXCEEDED`). One cart holds one restaurant; cross-city adds are allowed and
+responses return the restaurant's city. Search, menu, add and PATCH fail closed for
+unresolved profile allergens and untrusted allergen data; `GET /api/v1/cart` and
+`DELETE /api/v1/cart/items/{dish_id}` stay available so the user can inspect and clean up
+an existing cart. Malformed `open_hours` fails closed as
+`closure_reason: "invalid_open_hours"`, and a cart view whose restaurant is no longer in
+the source reports `"unavailable"`. Restaurant descriptions are never returned.
+
+Cart mutations serialize on the user's cart row lock. Add re-validates the dish under
+that lock and retries boundedly if a concurrent delete removes the cart, so concurrent
+add/delete requests converge instead of failing spuriously.
+
+**ETA:** Haversine distance (Earth radius 6371.0 km) from the profile's deterministic
+per-city-centre coordinates to the restaurant, fixed 20 km/h travel speed,
+`travel_minutes = ceil(distance_km * 3)`, `eta_minutes = prep_minutes + travel_minutes`.
+Open hours use the IST clock. Details and all decisions are in
+[`docs/DECISIONS.md`](docs/DECISIONS.md); the service layer is in
+`backend/app/services/{restaurants,carts,eta,text_safety,menu,profiles}.py`.
+
+```bash
+TOKEN='<bearer token>'
+curl -H "Authorization: Bearer $TOKEN" \
+  'http://127.0.0.1:8000/api/v1/restaurants?cuisine=South%20Indian&vegetarian=true&max_price_band=2&max_eta_minutes=60'
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/api/v1/restaurants/R001/menu
+curl -X POST http://127.0.0.1:8000/api/v1/cart/items \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"dish_id": "D0001", "quantity": 1}'
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8000/api/v1/cart
+curl -X PATCH http://127.0.0.1:8000/api/v1/cart/items/D0001 \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"quantity": 2}'
+curl -X DELETE -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8000/api/v1/cart/items/D0001
+```
+
 ## Getting a test token
 
 With the server running locally:

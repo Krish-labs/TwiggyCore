@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
 
 from backend.app.core.database import get_db
 from backend.app.core.db_urls import validate_test_database_urls
@@ -17,7 +18,11 @@ from backend.app.models import Base
 
 @pytest.fixture
 def engine():
-    engine = create_engine("sqlite:///:memory:")
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
     Base.metadata.create_all(engine)
     yield engine
     engine.dispose()
@@ -29,6 +34,22 @@ def session(engine):
     s = Session()
     yield s
     s.close()
+
+
+@pytest.fixture
+def client(session):
+    """TestClient wired to the in-memory SQLite session (non-PostgreSQL API tests)."""
+    from backend.app.main import app
+
+    def override_db():
+        yield session
+
+    app.dependency_overrides[get_db] = override_db
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 @pytest.fixture
@@ -61,8 +82,8 @@ def postgres_test_engine():
             revision = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one_or_none()
-            if revision != "0002":
-                raise RuntimeError("PostgreSQL test database must already be migrated to 0002")
+            if revision != "0003":
+                raise RuntimeError("PostgreSQL test database must already be migrated to 0003")
         yield engine
     finally:
         engine.dispose()

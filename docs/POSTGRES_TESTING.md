@@ -54,7 +54,7 @@ uv run --python 3.12 alembic -c backend/alembic.ini upgrade head
 
 This explicit command is separate from test execution. Pytest fixtures do not
 create databases or run migrations; they require the test database to already
-be at Alembic revision `0002`. Do not use an arbitrary URL override to target a
+be at Alembic revision `0003`. Do not use an arbitrary URL override to target a
 database.
 
 ## Test selections
@@ -95,6 +95,19 @@ workers in one rate-limit window, while a start barrier and database statement
 timeout bound worker waits. If the test process is forcibly terminated before
 its `finally` block executes, its uniquely identified counter row could remain;
 the test does not perform broad cleanup.
+
+The Stage 3 cart concurrency tests (`backend/tests/test_postgres_commerce.py`)
+also use real commits from separate engine sessions. Each test creates a
+uniquely identified user, restaurant(s) and dish(es), runs workers that contend
+on cart creation/locking or on add-versus-delete-last-item, and in `finally`
+deletes only that run's user (cascading carts and items), dishes and
+restaurants. The validation-under-lock and add-versus-delete tests coordinate by
+polling `pg_stat_activity` from fresh connections for the worker's unique
+`application_name` while it waits on a row lock; the add-versus-delete test
+pauses the first upsert briefly so a concurrent last-item delete commits between
+the upsert and the lock, then asserts the bounded retry converges. If the process
+is killed before `finally`, those uniquely identified rows could remain; no broad
+cleanup is performed.
 
 ## Database-enforced profile gaps
 

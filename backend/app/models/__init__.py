@@ -1,6 +1,7 @@
 from .api_rate_limit import ApiRateLimit
 from .auth_token import AuthToken
 from .base import Base
+from .cart import Cart, CartItem
 from .dish import Dish
 from .dish_allergen import KNOWN_ALLERGENS, DishAllergen
 from .restaurant import Restaurant
@@ -19,4 +20,6 @@ __all__ = [
     "UserProfileAllergenMatch",
     "AuthToken",
     "ApiRateLimit",
+    "Cart",
+    "CartItem",
 ]

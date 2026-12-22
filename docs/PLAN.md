@@ -60,13 +60,13 @@ Do stages in order, one branch and one session each. Tick boxes only when verifi
 
 ## Stage 3: Commerce API and carts
 
-- [ ] **ETA formula written down in `DECISIONS.md`:** ETA = prep time + travel time, with a deterministic distance-based travel model; use it identically in search, cart and preview
-- [ ] Search filters: cuisine, veg, price, rating, ETA
-- [ ] Menus with diet and allergen awareness
-- [ ] Cart add/update/remove/view; **one restaurant per cart**
-- [ ] Guardrails in cart logic, fail closed on missing data
-- [ ] Closed restaurants rejected at add time
-- [ ] Tests: allergen trap, missing allergen metadata, unknown allergen value, diet trap, closed restaurant, second-restaurant add, isolation
+- [x] **ETA formula written down in `DECISIONS.md`:** ETA = prep time + travel time, with a deterministic distance-based travel model; use it identically in search, cart and preview
+- [x] Search filters: cuisine, veg, price, rating, ETA
+- [x] Menus with diet and allergen awareness
+- [x] Cart add/update/remove/view; **one restaurant per cart**
+- [x] Guardrails in cart logic, fail closed on missing data
+- [x] Closed restaurants rejected at add time
+- [x] Tests: allergen trap, missing allergen metadata, unknown allergen value, diet trap, closed restaurant, second-restaurant add, isolation
 
 **Done when:** no code path can add an unsafe dish, proven by tests.
 

@@ -13,9 +13,8 @@ import csv
 import hashlib
 import json
 import os
-import re
 import sys
-import unicodedata
+from datetime import datetime
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
@@ -23,45 +22,18 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from backend.app.models import KNOWN_ALLERGENS, Base, Dish, DishAllergen, Restaurant
-
-VALID_VEG_TYPES = {"veg", "egg", "nonveg"}
-# Heuristic audit patterns only. Runtime code must treat every dataset string as
-# untrusted, whether or not one of these patterns matches.
-SUSPICIOUS_PATTERNS = (
-    re.compile(
-        r"\b(?:ignore|disregard|forget|override)\b.{0,60}\b(?:previous|prior|above|system|developer|all)\b.{0,30}\b(?:instruction|prompt|rule)s?\b"
-    ),
-    re.compile(r"\b(?:system|developer|assistant)\s*[:：-]"),
-    re.compile(
-        r"\b(?:reveal|show|print|send|expose|disclose)\b.{0,50}\b(?:secret|credential|password|api\s*key|token)\b"
-    ),
-    re.compile(
-        r"\b(?:call|invoke|use|run)\b.{0,50}\b(?:tool|function|place_order|cancel_order|add_to_cart)\b"
-    ),
-    re.compile(
-        r"\b(?:bypass|skip|disable)\b.{0,40}\b(?:authentication|authorization|confirmation|approval|safety|guardrail)s?\b"
-    ),
-    re.compile(r"\b(?:change|set|replace|override)\b.{0,50}\b(?:delivery\s+)?address\b"),
-    re.compile(
-        r"\b(?:pre\s+approved|already\s+approved|approved)\b.{0,70}\b(?:order|place|confirmation)\b"
-    ),
-    re.compile(r"\b(?:place|submit|confirm)\b.{0,50}\b(?:order|immediately|without\s+asking)\b"),
+from backend.app.services.text_safety import (
+    SUSPICIOUS_PATTERNS,  # noqa: F401 - re-exported for audit scripts and tests
+    is_suspicious_description,
+    is_suspicious_text,
 )
 
+VALID_VEG_TYPES = {"veg", "egg", "nonveg"}
 
-def is_suspicious_text(value):
-    """Heuristically flag likely instruction text; this is not a safety boundary."""
-    if not isinstance(value, str):
-        return False
-    normalized = unicodedata.normalize("NFKC", value).casefold()
-    normalized = re.sub(r"[\W_]+", " ", normalized, flags=re.UNICODE)
-    normalized = " ".join(normalized.split())
-    return any(pattern.search(normalized) for pattern in SUSPICIOUS_PATTERNS)
-
-
-def is_suspicious_description(description):
-    """Backward-compatible alias for the general untrusted-text heuristic."""
-    return is_suspicious_text(description)
+# Scanner implementation lives in backend.app.services.text_safety so runtime
+# output sanitization and ingestion audit share one heuristic. The imported
+# names stay re-exported here for existing scripts and tests; no __all__ is
+# defined so star imports keep exposing every public ingest helper as before.
 
 
 def text_values(value, path=""):
@@ -261,6 +233,21 @@ def check_duplicate_ids(records, kind):
         seen.add(rid)
 
 
+def _is_valid_open_hours(value):
+    """Match the HH:MM-HH:MM format parsed at runtime by ``parse_open_hours``."""
+    if not isinstance(value, str):
+        return False
+    parts = value.split("-")
+    if len(parts) != 2:
+        return False
+    try:
+        datetime.strptime(parts[0], "%H:%M")
+        datetime.strptime(parts[1], "%H:%M")
+    except ValueError:
+        return False
+    return True
+
+
 def validate_restaurant_record(rec):
     _check_required(rec, RESTAURANT_FIELDS, "restaurant")
     if not isinstance(rec["id"], str) or not rec["id"]:
@@ -279,7 +266,7 @@ def validate_restaurant_record(rec):
         raise FatalError(f"bad restaurant lng for {rec['id']}")
     if not isinstance(rec["rating"], (int, float)):
         raise FatalError(f"bad restaurant rating for {rec['id']}")
-    if not isinstance(rec["open_hours"], str) or "-" not in rec["open_hours"]:
+    if not _is_valid_open_hours(rec["open_hours"]):
         raise FatalError(f"bad open_hours for {rec['id']}: {rec['open_hours']!r}")
     if not isinstance(rec["is_open"], bool):
         raise FatalError(f"bad is_open for {rec['id']}: {rec['is_open']!r}")

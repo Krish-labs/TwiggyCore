@@ -32,7 +32,9 @@ def validate_profile(profile):
 def parse_open_hours(open_hours, now):
     """Return True if `now` (datetime) falls within open_hours.
 
-    Handles cross-midnight ranges such as "18:00-02:00".
+    Handles cross-midnight ranges such as "18:00-02:00". Raises ValueError (or
+    TypeError/AttributeError for non-string values) on malformed input; callers
+    that classify restaurants use ``closure_reason``, which fails closed.
     """
     start_s, end_s = open_hours.split("-")
     start = datetime.strptime(start_s, "%H:%M").time()
@@ -44,10 +46,63 @@ def parse_open_hours(open_hours, now):
     return t >= start or t < end
 
 
-def restaurant_available(restaurant, now):
+def closure_reason(restaurant, now):
+    """Return why a restaurant is not accepting orders, or None when it is.
+
+    Malformed or missing ``open_hours`` fails closed as ``invalid_open_hours``.
+    """
     if not restaurant.is_open:
-        return False
-    return parse_open_hours(restaurant.open_hours, now)
+        return "temporarily_closed"
+    try:
+        is_open_now = parse_open_hours(restaurant.open_hours, now)
+    except (AttributeError, TypeError, ValueError):
+        return "invalid_open_hours"
+    if not is_open_now:
+        return "outside_open_hours"
+    return None
+
+
+def restaurant_available(restaurant, now):
+    return closure_reason(restaurant, now) is None
+
+
+def dish_available(dish):
+    return bool(dish.source_available) and not bool(dish.is_quarantined)
+
+
+def diet_allows_dish(diet, dish):
+    if diet in (None, "nonveg"):
+        return True
+    if diet == "veg":
+        return dish.veg_type == "veg"
+    if diet == "eggetarian":
+        return dish.veg_type in ("veg", "egg")
+    if diet == "jain":
+        return dish.veg_type == "veg" and bool(dish.jain_friendly)
+    raise ValueError(f"invalid diet: {diet!r}")
+
+
+def allergens_known(allergen_values):
+    return all(value in KNOWN_ALLERGENS for value in allergen_values)
+
+
+def dish_eligibility_error(dish, allergen_values, diet, excluded_allergens):
+    """Return None when a dish is orderable for the profile, else an error code.
+
+    Fails closed for unavailable or quarantined dishes and for unknown allergen
+    values. Dietary restrictions and allergen exclusions are checked independently.
+    """
+    if not dish.source_available:
+        return "DISH_UNAVAILABLE"
+    if dish.is_quarantined:
+        return "DISH_QUARANTINED"
+    if not allergens_known(allergen_values):
+        return "UNKNOWN_ALLERGEN_DATA"
+    if not diet_allows_dish(diet, dish):
+        return "DIET_CONFLICT"
+    if set(allergen_values) & set(excluded_allergens):
+        return "ALLERGEN_CONFLICT"
+    return None
 
 
 def get_candidate_dishes(session, profile, now):
@@ -63,7 +118,7 @@ def get_candidate_dishes(session, profile, now):
     result = []
     for dish, rest in rows:
         # dish availability
-        if not dish.source_available or dish.is_quarantined:
+        if not dish_available(dish):
             continue
         # restaurant availability (closed, unavailable, out-of-hours)
         if not restaurant_available(rest, now):
@@ -72,11 +127,7 @@ def get_candidate_dishes(session, profile, now):
         if "city" in profile and rest.city != profile["city"]:
             continue
         # diet filter
-        if diet == "veg" and dish.veg_type != "veg":
-            continue
-        if diet == "eggetarian" and dish.veg_type not in ("veg", "egg"):
-            continue
-        if diet == "jain" and not (dish.veg_type == "veg" and dish.jain_friendly):
+        if not diet_allows_dish(diet, dish):
             continue
         # nonveg: no dish-type restriction (dietary preference)
         # allergen exclusion (independent)

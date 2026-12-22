@@ -1,8 +1,10 @@
 import unicodedata
+from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
-from backend.app.models import UserProfileAllergenInput, UserProfileAllergenMatch
+from backend.app.models import UserProfile, UserProfileAllergenInput, UserProfileAllergenMatch
+from backend.app.services.errors import CommerceError
 
 ALIASES = {"milk": ("dairy",), "eggs": ("egg",), "nuts": ("peanut", "tree_nut")}
 CANONICAL = {"dairy", "gluten", "soy", "peanut", "tree_nut", "egg", "shellfish"}
@@ -83,3 +85,85 @@ def require_resolved_allergens(session: Session, user_id):
     for row in validate_allergen_records(session, user_id):
         if row.resolution_status == "unresolved":
             raise ValueError("unresolved profile allergen must be resolved")
+
+
+@dataclass(frozen=True)
+class ProfileBasics:
+    user_id: object
+    city: str
+    diet: str
+    default_budget_paise: int
+    latitude: float
+    longitude: float
+
+
+@dataclass(frozen=True)
+class OrderableProfile(ProfileBasics):
+    allergens: frozenset[str]
+
+
+def _profile_inconsistent() -> CommerceError:
+    return CommerceError(500, "PROFILE_INCONSISTENT", "Profile data is missing or inconsistent")
+
+
+def load_profile_basics(session: Session, user_id) -> ProfileBasics:
+    """Load validated profile fields without judging allergen resolution status."""
+    profile = session.get(UserProfile, user_id)
+    if profile is None:
+        raise _profile_inconsistent()
+    if (
+        profile.diet not in DIETS
+        or profile.default_budget_paise is None
+        or profile.default_budget_paise <= 0
+        or profile.latitude is None
+        or profile.longitude is None
+        or not isinstance(profile.city, str)
+        or not profile.city.strip()
+    ):
+        raise _profile_inconsistent()
+    try:
+        latitude = float(profile.latitude)
+        longitude = float(profile.longitude)
+    except (TypeError, ValueError):
+        raise _profile_inconsistent() from None
+    return ProfileBasics(
+        user_id=user_id,
+        city=profile.city,
+        diet=profile.diet,
+        default_budget_paise=int(profile.default_budget_paise),
+        latitude=latitude,
+        longitude=longitude,
+    )
+
+
+def load_orderable_profile(session: Session, user_id) -> OrderableProfile:
+    """Load the profile for search, menu and cart mutations.
+
+    Fails closed: inconsistent allergen rows raise ``PROFILE_INCONSISTENT`` (500)
+    and unresolved allergens raise ``PROFILE_ALLERGEN_UNRESOLVED`` (409).
+    """
+    basics = load_profile_basics(session, user_id)
+    try:
+        records = validate_allergen_records(session, user_id)
+    except ValueError:
+        raise _profile_inconsistent() from None
+    unresolved = [row for row in records if row.resolution_status == "unresolved"]
+    if unresolved:
+        raise CommerceError(
+            409,
+            "PROFILE_ALLERGEN_UNRESOLVED",
+            "Resolve all profile allergens before ordering",
+            {"unresolved_count": len(unresolved)},
+        )
+    allergens = frozenset(match.canonical_allergen for row in records for match in row.matches)
+    if not allergens <= CANONICAL:
+        raise _profile_inconsistent()
+    return OrderableProfile(
+        user_id=basics.user_id,
+        city=basics.city,
+        diet=basics.diet,
+        default_budget_paise=basics.default_budget_paise,
+        latitude=basics.latitude,
+        longitude=basics.longitude,
+        allergens=allergens,
+    )

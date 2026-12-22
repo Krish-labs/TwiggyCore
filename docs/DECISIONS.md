@@ -70,3 +70,101 @@
   recommendation/ordering.
   Alternative rejected: returning 409/422 from `/api/v1/me`, which hides the unresolved
   entry from the user's own profile view and is not required by `docs/BRIEF.md`.
+
+## Stage 3
+
+- **ETA formula (approved).** Haversine distance in kilometres (Earth radius 6371.0)
+  between the profile coordinates and the restaurant coordinates; fixed travel speed of
+  20 km/h; `travel_minutes = ceil(distance_km * 3)` using the unrounded distance;
+  `eta_minutes = prep_minutes + travel_minutes`. Open hours are evaluated on the IST
+  (`Asia/Kolkata`) clock; services accept an injectable `now`. Profile coordinates are
+  the deterministic per-city-centre estimates stored at signup (`CITY_COORDINATES`), not
+  the user's exact address. `distance_km` is returned rounded to 2 decimal places while
+  travel minutes use the unrounded value.
+- **Where prep time applies.** Menu dish ETA uses that dish's `prep_minutes`. Search and
+  menu restaurant-level ETA use the minimum `prep_minutes` over the restaurant's
+  available, non-quarantined, known-allergen dishes (the menu restaurant ETA is `null`
+  if there are none). Cart item ETA uses the dish prep; cart ETA uses the maximum prep
+  over items in the cart. The cart restaurant payload exposes distance/travel, not a
+  single restaurant ETA.
+- **Restaurant search.** Scoped to the profile city; excludes unavailable
+  (`source_available=false`), closed, outside-open-hours and restaurants with no dish
+  eligible for the profile. `vegetarian=true` means "has at least one available
+  non-quarantined `veg_type='veg'` dish"; it is not an exclusive-vegetarian claim and
+  dish eligibility remains governed by the profile. `cuisine` is case-insensitive exact.
+  `max_price_band` validates 1-4 against `restaurants.price_band`. `min_rating` is
+  inclusive 0-5. `max_eta_minutes` keeps rows with ETA at or below the value. Results
+  are ordered rating descending then id ascending. The profile default budget is not a
+  search filter. The service layer re-validates filter types/ranges for non-REST callers
+  and raises 422 `INVALID_FILTER` with `{"field": ...}`; REST `Query` validation still
+  returns the existing FastAPI 422 body first.
+- **Menu.** Missing or `source_available=false` restaurants return 404
+  `RESTAURANT_NOT_FOUND`. Closed or out-of-hours restaurants return 200 with
+  `accepting_orders=false` and `closure_reason` (`temporarily_closed` /
+  `outside_open_hours` / `invalid_open_hours`). Malformed `open_hours` fails closed as
+  `invalid_open_hours` instead of raising: search excludes the restaurant, the menu is
+  200 not accepting, and cart add/PATCH return 409 `RESTAURANT_CLOSED` with that
+  reason. Ingest validates the `HH:MM-HH:MM` format. Cart views (see below) report
+  `closure_reason: "unavailable"` when `source_available=false`. Dishes are filtered by
+  diet and canonical allergen exclusions independently; quarantined, unavailable and
+  unknown-allergen dishes are excluded. Cross-city menu retrieval and cart additions
+  are allowed; responses always carry the restaurant's city and ETA is computed from
+  the profile coordinates.
+- **Cart model.** `carts` has an independent UUID primary key (`cart_id` in responses;
+  never `user_id`), a unique `user_id` foreign key (one cart per user) and a
+  `restaurant_id` foreign key. `cart_items` has composite primary key
+  (`cart_id`, `dish_id`), a quantity check of 1-99 and a `dish_id` index. No prices or
+  names are stored: all lines, subtotal and total are recomputed from the database in
+  integer paise. `total_paise == subtotal_paise` in Stage 3 (no fees).
+- **Cart semantics.** Adding an existing dish increments its quantity. PATCH sets the
+  absolute quantity. Removing the last item deletes the cart row. A second restaurant
+  is rejected with `CART_RESTAURANT_MISMATCH`. Add and PATCH reject closed,
+  out-of-hours or unavailable restaurants and dishes that are unavailable, quarantined,
+  unknown-allergen, diet-conflicting or allergen-conflicting; PATCH requires the dish
+  and restaurant to still be orderable, while DELETE is always available for cleanup.
+  Budget is enforced on add and PATCH against `profile.default_budget_paise` using
+  integer paise; a rejected mutation leaves the cart unchanged. Quantity is validated
+  in the service layer with structured errors: a non-integer, boolean or value below 1
+  returns 422 `INVALID_QUANTITY`; an add/PATCH quantity or increment past 99 returns
+  409 `QUANTITY_LIMIT_EXCEEDED` (REST request-schema type/range violations still
+  return the existing FastAPI 422 body first). DELETE refreshes `carts.updated_at`
+  when other items remain; removing the last item deletes the cart row.
+- **Unresolved and inconsistent profiles.** Search, menu, add and PATCH fail closed:
+  unresolved allergen input returns 409 `PROFILE_ALLERGEN_UNRESOLVED`; inconsistent
+  allergen rows or a missing profile return 500 `PROFILE_INCONSISTENT`. Viewing and
+  deleting cart items use only basic profile fields, so cleanup remains possible with
+  unresolved allergens.
+- **Concurrency.** Every cart mutation serializes on the authenticated user's cart row.
+  PATCH and DELETE load the cart with `SELECT ... FOR UPDATE` before validating or
+  mutating. Add first reads only the dish's `restaurant_id` column (so no `Dish` entity
+  is cached before the lock), runs a dialect upsert (`INSERT ... ON CONFLICT (user_id)
+  DO NOTHING`) and locks the user's cart row with `SELECT ... FOR UPDATE`; restaurant/
+  dish validation, quantity and budget checks then run under that lock, so a closure,
+  quarantine or allergen change committed before the lock is honored. If a concurrent
+  last-item DELETE removes the cart between the upsert (a no-op for an existing cart)
+  and the lock, the upsert/lock pair is retried up to a bounded 5 attempts; exhaustion
+  raises the defensive 500 `CART_INCONSISTENT`. Retries rely on PostgreSQL READ
+  COMMITTED per-statement snapshots. Any error rolls the transaction back. PostgreSQL
+  behavior is proven by concurrent tests (first-cart creation, different restaurants,
+  validation under the lock, add-versus-delete-last-item); SQLite ignores `FOR UPDATE`
+  and is used for unit/API tests.
+- **Structured errors.** Only the six new endpoints use
+  `{"detail": {"code", "message", "details"}}`; `details` carries IDs, codes/field
+  names and numbers only. 404 codes: `RESTAURANT_NOT_FOUND`, `DISH_NOT_FOUND`,
+  `CART_ITEM_NOT_FOUND`. 409 codes: `PROFILE_ALLERGEN_UNRESOLVED`, `RESTAURANT_CLOSED`,
+  `RESTAURANT_UNAVAILABLE`, `DISH_UNAVAILABLE`, `DISH_QUARANTINED`,
+  `UNKNOWN_ALLERGEN_DATA`, `DIET_CONFLICT`, `ALLERGEN_CONFLICT`,
+  `CART_RESTAURANT_MISMATCH`, `BUDGET_EXCEEDED`, `QUANTITY_LIMIT_EXCEEDED`. 422
+  service-layer guards for non-REST callers: `INVALID_QUANTITY`, `INVALID_FILTER`
+  (REST request validation still returns the existing FastAPI 422 body first). 500:
+  `PROFILE_INCONSISTENT` (and defensive `CART_INCONSISTENT` when a cart references a
+  missing restaurant, or the cart row cannot be created and locked after the bounded
+  retries under sustained concurrent deletion). Existing endpoint errors, including 401
+  and FastAPI 422 bodies, are unchanged.
+- **Untrusted dataset text.** No Stage 3 response includes restaurant descriptions.
+  Restaurant names/cuisines and dish names pass through `sanitize_display_text`
+  (Unicode NFKC, control/format characters replaced by spaces, whitespace collapsed,
+  200-character cap; heuristic injection matches become `[withheld]`). The ingestion
+  scanner moved to `backend/app/services/text_safety.py`; `backend/scripts/ingest.py`
+  re-exports its names and does not restrict `__all__`, so audit behaviour and existing
+  imports are unchanged.
