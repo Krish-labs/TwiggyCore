@@ -254,3 +254,85 @@
   catalog mutation endpoints are introduced, revisit row-share locking.
 - **Local verification.** Migration `0004` was applied only to the guarded local
   `twiggy_genie_test` database (revision check updated to `0004`); Neon was untouched.
+
+## Stage 5 — MCP server (Streamable HTTP)
+
+- **SDK and transport.** Use official Python SDK `mcp==2.4.0` with v2 `MCPServer` and
+  `mcp.streamable_http_app(stateless_http=True, transport_security=...)`. The SDK app is
+  mounted at FastAPI root `/` after all existing routes, exposing the exact public
+  endpoint `/mcp` (verified: `/mcp/` redirects 307 to `/mcp`; `/mcp/mcp` is 404). There
+  is no ordinary FastAPI MCP route and no v1 `FastMCP` usage. Stage 5 adds no Alembic
+  migration.
+- **Lifecycle.** FastAPI lifespan enters/exits a fresh `MCPServer.session_manager.run()`
+  per host app lifespan. `MCPAppHolder` rebuilds the MCP server/Streamable HTTP app per
+  lifespan because the SDK session manager instance can only be run once; this supports
+  clean production shutdown/restart and repeated test app lifecycles.
+- **Shared authentication.** Extracted existing token checks into
+  `backend/app/services/auth.py::authenticate_bearer_token`; `current_auth` delegates to
+  it, preserving exact REST 401 behavior and `last_used_at` update semantics. Pure ASGI
+  `BearerAuthMiddleware` authenticates every `/mcp` and `/mcp/*` request (initialize,
+  tools/list, tools/call, GET, DELETE) before protocol processing, returns HTTP 401 with
+  `WWW-Authenticate: Bearer` for missing/malformed/invalid/revoked/expired/inactive
+  tokens, and stores only the token-derived `user_id` in a ContextVar reset in `finally`.
+  Raw bearer tokens/Authorization headers are never logged or passed to tools. No OAuth
+  discovery/TokenVerifier is introduced; client-supplied `user_id` or headers are never
+  trusted.
+- **Context propagation.** Verified with SDK 2.4.0 that ContextVar set by pure ASGI
+  middleware reaches both async and synchronous MCP tools (sync tools execute in AnyIO
+  worker threads). Production tools are synchronous thin wrappers; tool handlers fail
+  closed if the ContextVar is missing. `Resolve` is not used for identity because it
+  creates multi-round-trip `request_state` sealing complexity.
+- **Sessions.** `backend/app/mcp_server/runtime.py::MCPRuntime` owns an injectable
+  session factory (production `SessionLocal`; tests SQLite in-memory or guarded
+  PostgreSQL `twiggy_genie_test`). Authentication middleware and each tool call open
+  short-lived sessions and always close them; existing services retain commit/rollback
+  ownership. No MCP test may fall back to `DATABASE_URL`.
+- **Tool layer.** Exactly eight MCP tools: `search_restaurants`, `get_menu`,
+  `add_to_cart`, `view_cart`, `preview_order`, `place_order`, `track_order`,
+  `cancel_order`. Handlers contain no SQL or commerce logic; they call existing Stage 3/4
+  services with the token-derived user ID. `place_order` uses `place_order_outcome` to
+  return `idempotent_replay`. Strict Annotated constraints reject bool-as-int, non-finite
+  ratings, invalid ranges, overlong IDs; SDK may ignore undeclared extra arguments, so
+  identity always comes from ContextVar (tested with `user_id` smuggling).
+- **Output schema contract.** Each tool returns an object-rooted Pydantic `RootModel`
+  union of its existing success model and a shared `ToolErrorEnvelope`
+  (`{"error":{"code","message","details"}}`). Success payloads and field names are
+  unchanged; expected business errors keep `isError=true` and now also validate against
+  the tool's declared `outputSchema`. The root keeps `type: object` (via
+  `json_schema_extra`) so SDK 2.4.0 does not wrap the schema or success structured content
+  in a legacy `{"result": ...}` envelope. This was chosen over a success-only schema
+  because MCP Inspector CLI 2.20.0 validates `structuredContent` against `outputSchema`
+  even when `isError=true`; a schema-compatible union displays the actual business error
+  code/message/details instead of a schema-validation failure. Error mapping stays
+  centralized in `errors.py`; no tool defines its own error handling.
+- **Order approval and high-value rules.** Tool descriptions state that preview never
+  places an order, the calling assistant must display the summary and get explicit
+  customer approval before `place_order`, and `acknowledge_high_value=true` only after
+  explicit customer agreement above Rs 2,000 (200000 paise); MCP never auto-sets the flag.
+- **Structured errors.** Expected 4xx `CommerceError` results are returned from typed
+  tools as `CallToolResult(is_error=True, content=[TextContent(...)],
+  structured_content={"error":{"code","message","details"}})` using existing codes and
+  conforming to the tool's declared output schema. Authentication failures remain HTTP
+  401; unexpected/5xx errors map to schema-valid generic `INTERNAL_ERROR` without
+  SQL/tracebacks/tokens/secrets and log safe diagnostics.
+- **Transport security.** `TransportSecuritySettings(enable_dns_rebinding_protection=True,
+  allowed_hosts=settings.mcp_allowed_host_list, allowed_origins=settings.mcp_allowed_origin_list)`
+  with comma-separated env settings. Defaults are loopback-only; wildcard host/origin
+  entries and non-loopback `:*` port wildcards are rejected by settings validation
+  (loopback `:*` remains allowed for local development). `.env.example` contains
+  placeholders only; deployments must configure exact approved hosts/origins and never
+  disable DNS-rebinding protection.
+- **Stateless operation.** `stateless_http=True`; tools do not use elicitation, sampling,
+  roots, server-initiated notifications or progress streams. Modern sessionless and
+  legacy official clients were verified in Step 0; production tests use official
+  `mcp.Client` over real loopback HTTP.
+- **Inspector CLI verification.** MCP Inspector CLI 2.20.0 was run over Streamable HTTP
+  against a temporary local SQLite-backed server. All eight tools' success results
+  validated against their declared output schemas; representative business errors
+  (`RESTAURANT_NOT_FOUND`, `DISH_NOT_FOUND`, `ALLERGEN_CONFLICT`, `BUDGET_EXCEEDED`,
+  `CART_EMPTY`, `CONFIRMATION_EXPIRED`, `CART_CHANGED`, `DELIVERY_DETAILS_CHANGED`,
+  `HIGH_VALUE_ACKNOWLEDGEMENT_REQUIRED`, `ORDER_NOT_CANCELLABLE`, `INTERNAL_ERROR`)
+  returned `isError=true` with visible code/message/details and no schema-validation
+  failure. The Inspector browser UI and live Vercel deployment checks remain unchecked in
+  `docs/PLAN.md`; automated tests use real loopback uvicorn + official client, not
+  production deployment or Neon.

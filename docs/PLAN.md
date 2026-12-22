@@ -91,14 +91,15 @@ Do stages in order, one branch and one session each. Tick boxes only when verifi
 
 ## Stage 5: MCP server and first deploy
 
-- [ ] Check installed MCP SDK version and read its docs first
-- [ ] All eight tools with typed input and output schemas
-- [ ] Streamable HTTP at `/mcp`, bearer auth on every request, user from token only
-- [ ] Auth error tests, distinct from business-rule errors
-- [ ] Injection-safe tool outputs
-- [ ] Human tests in MCP Inspector and saves evidence
+- [x] Check installed MCP SDK version and read its docs first
+- [x] All eight tools with typed input and output schemas
+- [x] Streamable HTTP at `/mcp`, bearer auth on every request, user from token only
+- [x] Auth error tests, distinct from business-rule errors
+- [x] Injection-safe tool outputs
+- [x] MCP Inspector CLI 2.20.0 verification over Streamable HTTP (all eight success tools + representative structured business errors; temporary local SQLite setup)
+- [ ] Human tests in MCP Inspector browser UI and saves evidence
 - [ ] Deploy; run search → cart → preview → place → track against the live URL using a live eval token
-- [ ] README: how to connect a client
+- [x] README: how to connect a client
 
 **Done when:** the full flow works on the deployed URL.
 

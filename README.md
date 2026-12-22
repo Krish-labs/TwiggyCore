@@ -152,6 +152,154 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   http://127.0.0.1:8000/api/v1/orders/<order_id>/cancel
 ```
 
+## Stage 5 — Remote MCP server (Streamable HTTP)
+
+The existing Twiggy commerce services are exposed through an authenticated remote MCP
+server at exactly:
+
+```text
+POST/GET/DELETE /mcp
+```
+
+Transport is MCP Streamable HTTP using the official Python SDK `mcp==2.4.0`
+(`MCPServer`, `streamable_http_app(stateless_http=True)`). The FastAPI app registers all
+existing REST/health routes first, then mounts the MCP app at the root so the exact
+public endpoint is `/mcp` (not `/mcp/mcp`). The host FastAPI lifespan enters and exits
+`mcp.session_manager.run()`. No database migration is needed for Stage 5.
+
+### Authentication
+
+Every `/mcp` request must include the existing TwiggyCore bearer token obtained from
+`POST /api/eval/token` or auth login:
+
+```http
+Authorization: Bearer <token>
+```
+
+The pure ASGI `BearerAuthMiddleware` validates the token on every request (initialize,
+`tools/list`, `tools/call`, GET streams, DELETE) using the shared
+`backend/app/services/auth.py::authenticate_bearer_token` helper (same checks as REST:
+hash lookup, revocation, expiry, active user). Missing/invalid/revoked/expired tokens
+and inactive users receive `401 Unauthorized` with `WWW-Authenticate: Bearer` before MCP
+processing. Identity comes only from the validated token; `user_id` tool arguments or
+client headers are never trusted. The authenticated identity is carried in a ContextVar
+(reset after each request) and tool handlers receive it in worker threads.
+
+### Available MCP tools (exactly eight)
+
+| Tool | Arguments | Notes |
+|---|---|---|
+| `search_restaurants` | `cuisine?: str`, `vegetarian?: bool=false`, `max_price_band?: int 1-4`, `min_rating?: float 0-5`, `max_eta_minutes?: int >=1` | Profile city/diet/allergen-scoped search; sanitized names only, no descriptions. |
+| `get_menu` | `restaurant_id: str` | Returns eligible dishes/profile context. Closed restaurants may return `accepting_orders=false` + `closure_reason`; ordering remains blocked. |
+| `add_to_cart` | `dish_id: str`, `quantity?: int=1` | Strict integer 1-99; one-restaurant cart; diet/allergen/availability/budget rules enforced by service layer. |
+| `view_cart` | none | Current user's cart with DB-recomputed prices; empty cart shape when none. |
+| `preview_order` | `per_request_budget_paise?: int >=1` | Creates a 15-minute confirmation and returns order summary, destination, totals, effective budget, and high-value flag. Does not place an order. |
+| `place_order` | `confirmation_id: str`, `acknowledge_high_value?: bool=false` | Atomic placement; returns order snapshot + `idempotent_replay`. See approval workflow below. |
+| `track_order` | `order_id: str` | Owner-only; advances one simulated state per call: `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`. |
+| `cancel_order` | `order_id: str` | Owner-only; cancellable only in `PLACED`/`ACCEPTED`; repeated cancel is idempotent. |
+
+All tools reuse existing services (`backend/app/services/{restaurants,carts,orders}.py`)
+through thin wrappers in `backend/app/mcp_server/tools/`; no commerce rules are
+reimplemented in MCP. Responses are typed Pydantic models with integer paise and ISO-8601
+timestamps.
+
+### MCP output schema contract
+
+Each tool declares an object-rooted MCP `outputSchema` that is a Pydantic union of its
+success model and a shared structured error envelope
+(`{"error":{"code":"...","message":"...","details":{...}}}`). Successful calls return the
+existing success payload without a wrapper or field changes. Expected business errors
+return `isError=true` with the same error envelope in `structuredContent`. Because both
+branches are declared, clients that validate `structuredContent` against `outputSchema`
+(including MCP Inspector CLI 2.20.0) accept structured business errors instead of
+reporting an output-schema validation failure. The shared error models live in
+`backend/app/mcp_server/schemas.py`; error mapping stays centralized in
+`backend/app/mcp_server/errors.py`.
+
+**Explicit order approval workflow:** `preview_order` never places an order. The calling
+assistant must show the previewed summary to the customer and obtain explicit approval
+before invoking `place_order`. `acknowledge_high_value` must be `true` only when the
+customer explicitly agrees to an order strictly above Rs 2,000 (200000 paise); the tools
+never set this flag automatically. Repeating `place_order` with the same confirmation
+returns the existing order with `idempotent_replay=true` and creates no duplicate.
+
+### MCP errors
+
+- Authentication failures: HTTP `401` from middleware (`{"detail":"Unauthorized"}`).
+- Expected business errors (`CommerceError` 4xx): MCP tool result with `isError=true`,
+  `content` text, and `structured_content`:
+  `{"error":{"code":"...","message":"...","details":{...}}}` using existing codes such as
+  `BUDGET_EXCEEDED`, `ALLERGEN_CONFLICT`, `CONFIRMATION_EXPIRED`,
+  `HIGH_VALUE_ACKNOWLEDGEMENT_REQUIRED`, `ORDER_NOT_CANCELLABLE`. This envelope conforms
+  to every tool's declared output schema (its error union branch) and is never returned
+  as a successful result.
+- Internal/unexpected errors: generic `INTERNAL_ERROR` result with the same schema-valid
+  envelope; details, SQL, tokens and stack traces are not exposed to the client.
+
+### Connecting a client locally
+
+```bash
+# Start the API + MCP server (existing command)
+uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+
+# Obtain a local evaluation bearer token (never commit/share it)
+TOKEN=$(curl -s -X POST http://127.0.0.1:8000/api/eval/token \
+  -H 'Content-Type: application/json' \
+  -d '{"diet":"nonveg","allergens":[],"city":"Bengaluru","budget":500}' \
+  | python -c 'import json,sys; print(json.load(sys.stdin)["token"])')
+```
+
+Connect an MCP client (Streamable HTTP) to `http://127.0.0.1:8000/mcp` with header
+`Authorization: Bearer <TOKEN>`. For the MCP Inspector CLI locally (Node/npx required):
+
+```bash
+npx @modelcontextprotocol/inspector --cli --transport http \
+  --server-url http://127.0.0.1:8000/mcp \
+  --header "Authorization: Bearer $TOKEN" \
+  --method tools/call --tool-name get_menu --tool-arg restaurant_id=R1
+```
+
+**Verification status:** MCP Inspector CLI **2.20.0** was run over Streamable HTTP
+against a temporary local SQLite-backed server with a local eval token. All eight tools'
+successful responses conformed to their declared output schemas, and structured business
+errors (`RESTAURANT_NOT_FOUND`, `DISH_NOT_FOUND`, `ALLERGEN_CONFLICT`, `BUDGET_EXCEEDED`,
+`CART_EMPTY`, `CONFIRMATION_EXPIRED`, `CART_CHANGED`, `DELIVERY_DETAILS_CHANGED`,
+`HIGH_VALUE_ACKNOWLEDGEMENT_REQUIRED`, `ORDER_NOT_CANCELLABLE`, `INTERNAL_ERROR`) returned
+`isError=true` with visible code, message and safe details and no output-schema
+validation failure. The Inspector browser UI and a live Vercel deployment have not been
+tested. Automated tests use the official MCP Python client over a real loopback uvicorn
+server.
+
+### Transport security configuration
+
+`MCP_ALLOWED_HOSTS` and `MCP_ALLOWED_ORIGINS` are comma-separated allowlists passed to
+`TransportSecuritySettings` with DNS-rebinding protection enabled. Local defaults allow
+only loopback hosts on any port and local HTTP/HTTPS origins. For deployment set exact
+approved API hostnames and browser origins; wildcard `*` host/origin entries are rejected
+at settings validation, and `:*` port wildcards are accepted only for loopback
+development entries (non-loopback production hosts/origins must be exact values). Do not
+disable DNS-rebinding protection. See `.env.example`
+(placeholders only; never commit real `.env`).
+
+### Stage 5 tests
+
+```bash
+# All non-PostgreSQL tests (includes real loopback MCP protocol/auth/workflow tests)
+.venv/bin/python -m pytest backend/tests -m "not postgres" -q
+
+# Guarded PostgreSQL suite (uses local twiggy_genie_test at revision 0004)
+DATABASE_URL='postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie' \
+TEST_DATABASE_URL='postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie_test' \
+.venv/bin/python -m pytest backend/tests -m postgres -q
+
+.venv/bin/ruff check --no-cache backend
+.venv/bin/ruff format --check --no-cache backend
+```
+
+Not yet verified: live Vercel `/mcp` behavior and MCP Inspector browser-UI sessions
+(Inspector CLI 2.20.0 was verified locally as described above). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
+[`docs/DECISIONS.md`](docs/DECISIONS.md), and [`docs/POSTGRES_TESTING.md`](docs/POSTGRES_TESTING.md).
+
 ## Getting a test token
 
 With the server running locally:

@@ -16,10 +16,10 @@ from backend.app.core.security import (
     expiration,
     hash_password,
     issue_token,
-    token_hash,
     verify_password,
 )
 from backend.app.models import ApiRateLimit, AuthToken, User, UserProfile
+from backend.app.services.auth import authenticate_bearer_token
 from backend.app.services.profiles import (
     CITY_COORDINATES,
     DIETS,
@@ -160,18 +160,9 @@ def current_auth(
 ):
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
-    token = db.scalar(
-        select(AuthToken).where(AuthToken.token_hash == token_hash(credentials.credentials))
-    )
-    now = datetime.now(UTC)
-    if (
-        token is None
-        or token.revoked_at is not None
-        or token.expires_at <= now
-        or token.user.account_status != "active"
-    ):
+    token = authenticate_bearer_token(db, credentials.credentials, now=datetime.now(UTC))
+    if token is None:
         raise HTTPException(401, "Unauthorized", headers={"WWW-Authenticate": "Bearer"})
-    token.last_used_at = now
     return token
 
 

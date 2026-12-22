@@ -305,3 +305,81 @@ def test_http_rate_limit_ignores_vercel_headers_by_default_and_uses_them_in_verc
         ).status_code
         == 200
     )
+
+
+def test_mcp_transport_security_allows_loopback_wildcard_ports():
+    defaults = Settings(_env_file=None)
+    assert defaults.mcp_allowed_host_list == ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+    assert "http://127.0.0.1:*" in defaults.mcp_allowed_origin_list
+    assert "https://localhost:*" in defaults.mcp_allowed_origin_list
+
+    explicit_local = Settings(
+        _env_file=None,
+        mcp_allowed_hosts="localhost:8000,127.0.0.1:8000,[::1]:8000",
+        mcp_allowed_origins="http://localhost:8000,http://127.0.0.1:8000,http://[::1]:8000",
+    )
+    assert explicit_local.mcp_allowed_host_list == [
+        "localhost:8000",
+        "127.0.0.1:8000",
+        "[::1]:8000",
+    ]
+    assert explicit_local.mcp_allowed_origin_list == [
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "http://[::1]:8000",
+    ]
+
+
+def test_mcp_transport_security_accepts_explicit_production_hosts_and_origins():
+    cfg = Settings(
+        _env_file=None,
+        app_env="production",
+        database_url=_VALID_DB_URL,
+        token_secret=_VALID_TOKEN_SECRET,
+        rate_limit_hmac_secret=_VALID_RATE_LIMIT_SECRET,
+        mcp_allowed_hosts="mcp.twiggy.example.com,mcp.twiggy.example.com:443,[2001:db8::10]:443",
+        mcp_allowed_origins="https://app.twiggy.example.com,https://app.twiggy.example.com:443",
+    )
+    assert cfg.is_deployed is True
+    assert cfg.mcp_allowed_host_list == [
+        "mcp.twiggy.example.com",
+        "mcp.twiggy.example.com:443",
+        "[2001:db8::10]:443",
+    ]
+    assert cfg.mcp_allowed_origin_list == [
+        "https://app.twiggy.example.com",
+        "https://app.twiggy.example.com:443",
+    ]
+
+
+@pytest.mark.parametrize(
+    "hosts, origins",
+    [
+        ("api.example.com:*", ""),
+        ("[2001:db8::1]:*", ""),
+        ("*.example.com", ""),
+        ("*", ""),
+        ("*:*", ""),
+        ("mcp.twiggy.example.com:*", ""),
+        ("", "https://app.example.com:*"),
+        ("", "http://api.example.com:*"),
+        ("", "https://*.example.com"),
+        ("", "https://*"),
+        ("", "*"),
+        ("", "http://*"),
+        ("", "https://app.example.com/path"),
+        ("", "ftp://app.example.com"),
+    ],
+)
+def test_mcp_transport_security_rejects_non_loopback_wildcards_and_invalid_entries(hosts, origins):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, mcp_allowed_hosts=hosts, mcp_allowed_origins=origins)
+
+
+def test_mcp_transport_security_builder_enables_dns_rebinding_protection():
+    from backend.app.mcp_server.server import build_transport_security
+
+    security = build_transport_security()
+    assert security.enable_dns_rebinding_protection is True
+    assert security.validate_host is True
+    assert security.validate_origin is True
