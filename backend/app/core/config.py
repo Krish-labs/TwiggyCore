@@ -1,7 +1,9 @@
+import base64
+import binascii
 import ipaddress
 from typing import Literal
 
-from pydantic import model_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _DEFAULT_DATABASE_URL = "postgresql+psycopg2://user:password@localhost:5432/twiggy_genie"
@@ -27,6 +29,11 @@ _DEFAULT_MCP_ALLOWED_ORIGINS = (
     "http://127.0.0.1:*,http://localhost:*,http://[::1]:*,"
     "https://127.0.0.1:*,https://localhost:*,https://[::1]:*"
 )
+_DEFAULT_GENIE_ALLOWED_ORIGINS = (
+    "http://localhost:5173,http://127.0.0.1:5173,"
+    "http://localhost:8000,http://127.0.0.1:8000,http://testserver"
+)
+_GENIE_KEY_BYTES = 32
 
 
 def _parse_csv(value: str) -> list[str]:
@@ -103,6 +110,31 @@ class Settings(BaseSettings):
     rate_limit_window_seconds: int = 60
     mcp_allowed_hosts: str = _DEFAULT_MCP_ALLOWED_HOSTS
     mcp_allowed_origins: str = _DEFAULT_MCP_ALLOWED_ORIGINS
+    genie_token_encryption_key: str | None = None
+    genie_session_ttl_hours: int = 24
+    genie_session_idle_timeout_minutes: int = 120
+    genie_cookie_secure: bool = True
+    genie_allowed_origins: str = _DEFAULT_GENIE_ALLOWED_ORIGINS
+
+    @field_validator("genie_token_encryption_key", mode="before")
+    @classmethod
+    def validate_genie_key_presence(cls, value):
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("GENIE_TOKEN_ENCRYPTION_KEY must be a base64-encoded 32-byte key")
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            decoded = base64.b64decode(stripped, validate=True)
+        except (binascii.Error, ValueError):
+            raise ValueError(
+                "GENIE_TOKEN_ENCRYPTION_KEY must be a base64-encoded 32-byte key"
+            ) from None
+        if len(decoded) != _GENIE_KEY_BYTES:
+            raise ValueError("GENIE_TOKEN_ENCRYPTION_KEY must be a base64-encoded 32-byte key")
+        return stripped
 
     @property
     def mcp_allowed_host_list(self) -> list[str]:
@@ -111,6 +143,58 @@ class Settings(BaseSettings):
     @property
     def mcp_allowed_origin_list(self) -> list[str]:
         return _parse_csv(self.mcp_allowed_origins)
+
+    @property
+    def genie_allowed_origin_list(self) -> list[str]:
+        return _parse_csv(self.genie_allowed_origins)
+
+    @model_validator(mode="after")
+    def validate_genie_settings(self):
+        if self.genie_session_ttl_hours <= 0:
+            raise ValueError("GENIE_SESSION_TTL_HOURS must be positive")
+        idle_limit = self.genie_session_ttl_hours * 60
+        if (
+            self.genie_session_idle_timeout_minutes <= 0
+            or self.genie_session_idle_timeout_minutes > idle_limit
+        ):
+            raise ValueError(
+                "GENIE_SESSION_IDLE_TIMEOUT_MINUTES must be positive and no greater than "
+                "the absolute session TTL"
+            )
+        origins = self.genie_allowed_origin_list
+        if not origins:
+            raise ValueError("GENIE_ALLOWED_ORIGINS must contain at least one origin")
+        for origin in origins:
+            scheme, separator, host_port = origin.partition("://")
+            if (
+                not separator
+                or scheme.casefold() not in {"http", "https"}
+                or not host_port
+                or "*" in origin
+                or any(char in host_port for char in ("/", "?", "#", "@"))
+            ):
+                raise ValueError(
+                    "GENIE_ALLOWED_ORIGINS entries must be exact http(s) scheme://host[:port] "
+                    "origins"
+                )
+        if self.is_deployed:
+            if not self.genie_cookie_secure:
+                raise ValueError(
+                    "GENIE_COOKIE_SECURE must be true in production/preview environments"
+                )
+            if not self.genie_token_encryption_key:
+                raise ValueError(
+                    "GENIE_TOKEN_ENCRYPTION_KEY is required in production/preview environments"
+                )
+            for origin in origins:
+                _, _, host_port = origin.partition("://")
+                host = _host_only(host_port)
+                if _is_loopback_host(host) or host.casefold() == "testserver":
+                    raise ValueError(
+                        "GENIE_ALLOWED_ORIGINS must use exact non-loopback origins in "
+                        "production/preview environments"
+                    )
+        return self
 
     @property
     def is_deployed(self) -> bool:

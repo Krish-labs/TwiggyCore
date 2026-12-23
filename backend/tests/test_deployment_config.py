@@ -1,3 +1,4 @@
+import base64
 import importlib
 import tomllib
 from pathlib import Path
@@ -14,6 +15,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _VALID_TOKEN_SECRET = "tok-" + "a" * 40
 _VALID_RATE_LIMIT_SECRET = "rlm-" + "b" * 40
 _VALID_DB_URL = "postgresql+psycopg2://app:not-real@db.example.invalid:5432/twiggy"
+_VALID_GENIE_KEY = base64.b64encode(b"k" * 32).decode("ascii")
+_VALID_GENIE_ORIGIN = "https://app.example.invalid"
 
 
 def _make_request(peer: str | None = "127.0.0.1", headers: dict[str, str] | None = None) -> Request:
@@ -69,6 +72,11 @@ def test_settings_defaults_allow_local_development():
     assert cfg.vercel_env is None
     assert cfg.trusted_proxy_provider == "none"
     assert cfg.is_deployed is False
+    assert cfg.genie_token_encryption_key is None
+    assert cfg.genie_cookie_secure is True
+    assert cfg.genie_session_ttl_hours == 24
+    assert cfg.genie_session_idle_timeout_minutes == 120
+    assert "http://localhost:5173" in cfg.genie_allowed_origin_list
 
 
 def test_settings_rejects_unknown_trusted_proxy_provider():
@@ -90,6 +98,8 @@ def test_deployed_settings_accept_valid_distinct_secrets_and_db_url(env_kwargs):
         database_url=_VALID_DB_URL,
         token_secret=_VALID_TOKEN_SECRET,
         rate_limit_hmac_secret=_VALID_RATE_LIMIT_SECRET,
+        genie_token_encryption_key=_VALID_GENIE_KEY,
+        genie_allowed_origins=_VALID_GENIE_ORIGIN,
         **env_kwargs,
     )
     assert cfg.is_deployed is True
@@ -125,6 +135,8 @@ def test_deployed_settings_reject_placeholder_or_short_secrets_without_leaking(
         "database_url": _VALID_DB_URL,
         "token_secret": _VALID_TOKEN_SECRET,
         "rate_limit_hmac_secret": _VALID_RATE_LIMIT_SECRET,
+        "genie_token_encryption_key": _VALID_GENIE_KEY,
+        "genie_allowed_origins": _VALID_GENIE_ORIGIN,
         **env_kwargs,
     }
     kwargs[field_name] = bad_value
@@ -145,6 +157,8 @@ def test_deployed_settings_reject_identical_secrets_and_default_database_url():
             database_url=_VALID_DB_URL,
             token_secret=_VALID_TOKEN_SECRET,
             rate_limit_hmac_secret=_VALID_TOKEN_SECRET,
+            genie_token_encryption_key=_VALID_GENIE_KEY,
+            genie_allowed_origins=_VALID_GENIE_ORIGIN,
         )
 
     default_url = "postgresql+psycopg2://user:password@localhost:5432/twiggy_genie"
@@ -155,6 +169,8 @@ def test_deployed_settings_reject_identical_secrets_and_default_database_url():
             database_url=default_url,
             token_secret=_VALID_TOKEN_SECRET,
             rate_limit_hmac_secret=_VALID_RATE_LIMIT_SECRET,
+            genie_token_encryption_key=_VALID_GENIE_KEY,
+            genie_allowed_origins=_VALID_GENIE_ORIGIN,
         )
     assert default_url not in str(exc_info.value)
 
@@ -339,6 +355,8 @@ def test_mcp_transport_security_accepts_explicit_production_hosts_and_origins():
         rate_limit_hmac_secret=_VALID_RATE_LIMIT_SECRET,
         mcp_allowed_hosts="mcp.twiggy.example.com,mcp.twiggy.example.com:443,[2001:db8::10]:443",
         mcp_allowed_origins="https://app.twiggy.example.com,https://app.twiggy.example.com:443",
+        genie_token_encryption_key=_VALID_GENIE_KEY,
+        genie_allowed_origins=_VALID_GENIE_ORIGIN,
     )
     assert cfg.is_deployed is True
     assert cfg.mcp_allowed_host_list == [
@@ -383,3 +401,54 @@ def test_mcp_transport_security_builder_enables_dns_rebinding_protection():
     assert security.enable_dns_rebinding_protection is True
     assert security.validate_host is True
     assert security.validate_origin is True
+
+
+def test_genie_settings_require_valid_key_cookie_and_origins_in_deployment():
+    base = {
+        "app_env": "production",
+        "database_url": _VALID_DB_URL,
+        "token_secret": _VALID_TOKEN_SECRET,
+        "rate_limit_hmac_secret": _VALID_RATE_LIMIT_SECRET,
+        "genie_token_encryption_key": _VALID_GENIE_KEY,
+        "genie_allowed_origins": _VALID_GENIE_ORIGIN,
+    }
+    with pytest.raises(ValidationError, match="GENIE_TOKEN_ENCRYPTION_KEY") as exc_info:
+        Settings(_env_file=None, **{**base, "genie_token_encryption_key": None})
+    assert _VALID_DB_URL not in str(exc_info.value)
+    for bad_key in ("not-base64", base64.b64encode(b"short").decode("ascii")):
+        with pytest.raises(ValidationError, match="GENIE_TOKEN_ENCRYPTION_KEY") as exc_info:
+            Settings(_env_file=None, **{**base, "genie_token_encryption_key": bad_key})
+        assert bad_key not in str(exc_info.value)
+    with pytest.raises(ValidationError, match="GENIE_COOKIE_SECURE"):
+        Settings(_env_file=None, **{**base, "genie_cookie_secure": False})
+    with pytest.raises(ValidationError, match="GENIE_ALLOWED_ORIGINS"):
+        Settings(_env_file=None, **{**base, "genie_allowed_origins": "http://localhost:5173"})
+    with pytest.raises(ValidationError, match="GENIE_ALLOWED_ORIGINS"):
+        Settings(_env_file=None, **{**base, "genie_allowed_origins": "https://*.example.com"})
+
+
+def test_genie_settings_accept_explicit_production_origin_and_dev_overrides():
+    production = Settings(
+        _env_file=None,
+        app_env="production",
+        database_url=_VALID_DB_URL,
+        token_secret=_VALID_TOKEN_SECRET,
+        rate_limit_hmac_secret=_VALID_RATE_LIMIT_SECRET,
+        genie_token_encryption_key=_VALID_GENIE_KEY,
+        genie_allowed_origins="https://genie.example.invalid",
+    )
+    assert production.genie_allowed_origin_list == ["https://genie.example.invalid"]
+    development = Settings(
+        _env_file=None,
+        genie_cookie_secure=False,
+        genie_allowed_origins="http://localhost:5173,http://testserver",
+        genie_session_ttl_hours=12,
+        genie_session_idle_timeout_minutes=30,
+    )
+    assert development.genie_cookie_secure is False
+    assert development.genie_session_ttl_hours == 12
+    assert development.genie_session_idle_timeout_minutes == 30
+    with pytest.raises(ValidationError, match="GENIE_ALLOWED_ORIGINS"):
+        Settings(_env_file=None, genie_allowed_origins="http://localhost:5173,*")
+    with pytest.raises(ValidationError, match="GENIE_SESSION_IDLE_TIMEOUT_MINUTES"):
+        Settings(_env_file=None, genie_session_ttl_hours=1, genie_session_idle_timeout_minutes=61)

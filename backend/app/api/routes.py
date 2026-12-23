@@ -12,19 +12,19 @@ from sqlalchemy.orm import Session
 
 from backend.app.core.config import settings
 from backend.app.core.database import get_db
-from backend.app.core.security import (
-    expiration,
-    hash_password,
-    issue_token,
-    verify_password,
+from backend.app.models import ApiRateLimit, AuthToken, User
+from backend.app.services.accounts import (
+    DuplicateAccountError,
+    InvalidCredentialsError,
+    authenticate_login,
+    create_eval_identity,
+    register_identity,
+    revoke_auth_token,
 )
-from backend.app.models import ApiRateLimit, AuthToken, User, UserProfile
 from backend.app.services.auth import authenticate_bearer_token
 from backend.app.services.profiles import (
-    CITY_COORDINATES,
     DIETS,
     normalize_city,
-    persist_allergens,
     validate_allergen_records,
     validate_allergens,
 )
@@ -85,24 +85,6 @@ class Login(BaseModel):
     model_config = ConfigDict(extra="forbid")
     email: str
     password: str
-
-
-def _profile_values(payload):
-    lat, lng = CITY_COORDINATES[payload.city]
-    return dict(
-        address=payload.address,
-        city=payload.city,
-        diet=payload.diet,
-        default_budget_paise=payload.budget * 100,
-        latitude=lat,
-        longitude=lng,
-    )
-
-
-def _new_token(db, user, hours):
-    raw, digest = issue_token()
-    db.add(AuthToken(user_id=user.id, token_hash=digest, expires_at=expiration(hours)))
-    return raw
 
 
 def _client_key(request: Request) -> str:
@@ -169,58 +151,33 @@ def current_auth(
 @router.post("/api/eval/token")
 def eval_token(payload: EvalPayload, request: Request, db: Session = Depends(get_db)):
     _rate_limit(db, request, "eval_token", settings.eval_rate_limit)
-    user = User(account_status="active")
-    db.add(user)
-    try:
-        db.flush()
-        db.add(UserProfile(user_id=user.id, **_profile_values(payload)))
-        persist_allergens(db, user.id, payload.allergens)
-        raw = _new_token(db, user, settings.eval_token_lifetime_hours)
-        db.commit()
-        return {"token": raw}
-    except Exception:
-        db.rollback()
-        raise
+    _user, raw = create_eval_identity(db, payload)
+    return {"token": raw}
 
 
 @router.post("/api/v1/auth/register", status_code=201)
 def register(payload: Registration, request: Request, db: Session = Depends(get_db)):
     _rate_limit(db, request, "auth", settings.auth_rate_limit)
-    email = payload.email.strip().casefold()
-    user = User(email=email, password_hash=hash_password(payload.password), account_status="active")
-    db.add(user)
     try:
-        db.flush()
-        db.add(UserProfile(user_id=user.id, **_profile_values(payload)))
-        persist_allergens(db, user.id, payload.allergens)
-        db.commit()
-        return {"id": str(user.id), "email": email}
-    except Exception as exc:
-        db.rollback()
-        if "unique" in str(exc).lower() or "duplicate" in str(exc).lower():
-            raise HTTPException(409, "Account already exists") from None
-        raise
+        user = register_identity(db, payload)
+    except DuplicateAccountError:
+        raise HTTPException(409, "Account already exists") from None
+    return {"id": str(user.id), "email": user.email}
 
 
 @router.post("/api/v1/auth/login")
 def login(payload: Login, request: Request, db: Session = Depends(get_db)):
     _rate_limit(db, request, "auth", settings.auth_rate_limit)
-    user = db.scalar(select(User).where(User.email == payload.email.strip().casefold()))
-    if (
-        user is None
-        or user.account_status != "active"
-        or not verify_password(payload.password, user.password_hash or "")
-    ):
-        raise HTTPException(401, "Invalid email or password")
-    raw = _new_token(db, user, settings.token_lifetime_hours)
-    db.commit()
+    try:
+        _user, raw = authenticate_login(db, payload)
+    except InvalidCredentialsError:
+        raise HTTPException(401, "Invalid email or password") from None
     return {"token": raw}
 
 
 @router.post("/api/v1/auth/logout", status_code=204)
 def logout(auth: AuthToken = Depends(current_auth), db: Session = Depends(get_db)):
-    auth.revoked_at = datetime.now(UTC)
-    db.commit()
+    revoke_auth_token(db, auth)
 
 
 @router.get("/api/v1/me")

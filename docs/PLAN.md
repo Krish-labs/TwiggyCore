@@ -105,41 +105,89 @@ Do stages in order, one branch and one session each. Tick boxes only when verifi
 
 ---
 
-## Stage 6: Evals and hardening
+## Stage 6: Genie agent, frontend, and evaluation
 
-- [ ] Eval runner for at least 25 of the 40 intents; start with 3 to 5 and grow
-- [ ] Report functional success and safety success separately, plus violations, tool calls, latency, cost
-- [ ] Raw results and config saved in `evals/results/`
-- [ ] Adversarial suite: injected text (ignore diet, change address, skip confirmation), allergens, diet, budget, confirmation integrity, authorization
-- [ ] Record **one real eval failure and the fix** in `DECISIONS.md`
+Stage 6 is consistently numbered as Phases 0–7. Stages 1–5 above remain unchanged.
 
-**Done when:** one command reproduces the table and the human has run it personally.
+### Phase 0: Architecture decisions
 
----
+- [x] Record approved Genie architecture in `docs/DECISIONS.md` (React + Vite, FastAPI BFF, LangGraph, official `mcp.Client`, PostgreSQL conversations, SSE, HttpOnly session cookie, provider-independent LLM adapter, long-lived backend deployment)
+- [x] Retain the exact eight Stage 5 MCP tools and document accepted cart/order/profile limitations
+- [x] Document BFF authentication boundary, explicit approval/high-value requirements, provider strategy, and deployment direction
+- [x] Align roadmap numbering so Stage 6 covers Genie agent, frontend, and evaluation
 
-## Stage 7: Genie agent and frontend
+### Phase 1: Evaluation harness
 
-- [ ] Agent uses MCP tools only
-- [ ] Multi-turn edits ("make it two", "swap the paneer for something less spicy")
-- [ ] Clarifying-question rule implemented and recorded: use profile first, ask at most one question
-- [ ] Explicit-approval rule: only a clear "yes" places the order; edits force a new preview
-- [ ] Streaming replies with tool-call trace (G1) and live cart panel
-- [ ] Conversation tests: stale confirmation, ambiguous intent, vague "looks good"
-- [ ] Re-run evals through Genie and compare to direct-MCP numbers
+- [x] Inspect and validate all 40 supplied intents (`data/raw/twiggy_genie_v1/intents.json`) and represent every one in the evaluation
+- [x] Add 15 deterministic Stage 6 fixtures in `evals/fixtures/stage6_scenarios.json` with validated schema
+- [x] Implement isolated temporary SQLite evaluation environment, official MCP client runner, declarative assertions, explicit approval simulator, redaction, metrics, and Markdown/JSON/JSONL reporting (`backend/app/evaluation/`, `backend/scripts/eval_mcp_baseline.py`)
+- [x] Run the direct MCP baseline through real Streamable HTTP: 31 supplied intents + 15 fixtures executed (46 passed, 0 failed, 0 safety violations); 9 supplied intents explicitly skipped with reasons
+- [x] Report functional and safety results separately; mark conversational task success, clarification quality, and provider cost as `NOT_APPLICABLE`/`null` until Genie/LLM exist
+- [x] Save run artifacts under `evals/results/<run_id>/` (run directories ignored by Git; README/.gitkeep tracked)
+- [x] Cover adversarial fixtures (injected catalog text, allergens, diet, budget, confirmation integrity, authorization, high-value boundary)
+- [x] Record real evaluation failures and fixes from baseline execution in `docs/DECISIONS.md`
+- [ ] Human runs the evaluation command personally and reviews the results
 
-**Done when:** a conversation orders food with a preview and an explicit "yes".
+**Done when:** one command reproduces the direct-MCP baseline table and the human has run it personally. Conversational evaluation remains deferred until Phase 3/6.
 
----
+### Phase 2: BFF session and persistence
 
-## Stage 8: Polish and submission
+- [x] Add HttpOnly Secure SameSite session cookie and server-side session store; keep Twiggy bearer token encrypted server-side (AES-256-GCM, `GENIE_TOKEN_ENCRYPTION_KEY`)
+- [x] Wrap existing `/api/eval/token` and REST register/login/logout contracts in BFF onboarding routes without changing Stage 5 auth (shared `services/accounts.py`)
+- [x] Add CSRF/Origin protection for state-changing BFF requests (`GENIE_ALLOWED_ORIGINS`, `X-Genie-CSRF`, bootstrap custom header)
+- [x] Add conversation/message/event persistence via PostgreSQL migration `0005_genie_bff.py`; no pending-order table yet (deferred to Phase 4 approval gate)
+- [x] Enforce user-scoped conversations/messages/events with consistent not-found behavior; preview/confirmation binding deferred to Phase 4
+- [x] Add session expiry/idle timeout/revocation/rotation/logout, token-cipher and conversation ownership tests; verify guarded local PostgreSQL migration `0004 → 0005` (and downgrade/re-upgrade)
 
-- [ ] README: setup, `.env.example`, test logins, **feature status table**, real eval results, **AI usage log**
-- [ ] `ARCHITECTURE.md`: diagram (guardrails below MCP), data model, trade-offs
-- [ ] Lint and tests runnable with one documented command (CI optional)
-- [ ] Optional: G2 preference memory, G3 live tracking, then bonuses only if core is solid
-- [ ] Check: repo public, created after the unlock time, with meaningful commits on at least five calendar days, no secrets in history, live link works in **incognito**, required endpoints and tool names unchanged
-- [ ] Write the 3-line summary (max 600 characters) last, claiming only what works
-- [ ] Walkthrough prep: why the confirmation id lives in code, how the agent decides to ask vs act, one eval failure and its fix
+**Done when:** browser receives no Twiggy token, refresh restores conversation state, and cross-user access is denied by tests. (Phase 2 complete; agent/LLM/SSE/frontend remain deferred.)
+
+### Phase 3: Genie agent and MCP/LLM integration
+
+- [ ] Implement LangGraph StateGraph explicit states (input, intent, clarification, tool selection, execution, error recovery, cart review, preview, approval, high-value acknowledgement, placement, final response)
+- [ ] Use official `mcp.Client` and tools discovered via `tools/list`; enforce exact eight-tool allowlist, schema validation, max 8 tool calls/turn, max 2 same-failure attempts, max 3 consecutive failures, no retry of mutating calls
+- [ ] Add provider-independent LLM adapter; API keys server-side only; no provider hardcoding
+- [ ] Implement prompt-injection boundaries and one-clarification rule
+- [ ] Store raw confirmation IDs only server-side; enforce explicit approval and high-value acknowledgement in BFF gate
+
+**Done when:** integration tests prove no unapproved/duplicate placement, tool errors are safe, and injection fixtures are ignored by the agent.
+
+### Phase 4: Streaming API and order approval UX
+
+- [ ] Implement SSE event contract (assistant deltas, real tool started/completed/failed, cart updated, approval required, order placed, done/error)
+- [ ] Persist event sequence for reconnect/replay; support cancellation without falsely cancelling an in-flight order
+- [ ] Refresh live cart from backend `view_cart`; never compute authoritative prices in UI
+- [ ] Add explicit approval action and separate high-value acknowledgement action
+
+**Done when:** contract tests cover every event, reconnect, cancellation, and preview-without-approval behavior.
+
+### Phase 5: React + Vite frontend
+
+- [ ] Build Welcome/onboarding, Genie chat, tool activity, restaurant results, menu view, live cart panel, preview/approval, order tracking, error/empty states
+- [ ] Responsive desktop/mobile layout; accessible controls; no token in localStorage; no invented prices/discounts/fees
+- [ ] Show genuine tool activity and clarify call-driven tracking progression
+
+**Done when:** a conversation orders food end to end with preview and explicit "yes"; vague approval does not place an order.
+
+### Phase 6: Genie end-to-end evaluation and hardening
+
+- [ ] Implement conversational Genie runner behind the existing evaluation interface
+- [ ] Run all 40 supplied intents where possible plus 15 fixtures through Genie; compare against direct-MCP baseline
+- [ ] Measure conversational task success, clarification quality, tool selection, guardrail violations, latency, cost where available
+- [ ] Run adversarial suite (prompt injection, address change, skip confirmation, allergens, diet, budget, stale confirmation, cross-user access)
+- [ ] Record one real conversational eval failure and fix in `docs/DECISIONS.md`
+
+**Done when:** reproducible Genie eval report exists with honest raw results and metrics; do not claim natural-language evaluation until this phase runs.
+
+### Phase 7: Deployment and submission readiness
+
+- [ ] Verify long-lived backend + `/mcp` + SSE + reconnect/cancellation on chosen host; deploy static frontend
+- [ ] Configure exact `MCP_ALLOWED_HOSTS`/`MCP_ALLOWED_ORIGINS`, provider/session secrets server-side, health checks, safe logs
+- [ ] Update README: setup, `.env.example`, test logins, feature status table, real eval results, AI usage log
+- [ ] Keep `ARCHITECTURE.md` diagram, data model, and trade-offs current
+- [ ] Verify lint/tests with documented commands; public repo, no secrets in history, live link works in incognito, required endpoints/tool names unchanged
+- [ ] Write 3-line summary (max 600 chars) claiming only what works; walkthrough prep (confirmation ID in code, ask-vs-act, one eval failure/fix)
+
+**Done when:** live link works without the developer, and documented results match actual verified capabilities.
 
 ---
 

@@ -20,3 +20,8 @@ venv/
 
 # OS
 .DS_Store
+
+# Evaluation run artifacts (keep README and .gitkeep only)
+evals/results/*
+!evals/results/.gitkeep
+!evals/results/README.md

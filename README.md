@@ -1,8 +1,12 @@
 # Twiggy Genie
 
 Food-delivery commerce backend (Python 3.12, FastAPI, SQLAlchemy, Alembic, PostgreSQL),
-a remote MCP server (Streamable HTTP) exposing it as tools, and "Genie", a web chat agent
-that uses those same MCP tools.
+a remote MCP server (Streamable HTTP) exposing it as tools, and "Genie", a planned web
+chat agent that will use those same MCP tools. Stages 1–5 (backend + MCP) are
+implemented; Stage 6 Phase 0/1 adds the approved architecture decisions and the
+direct-MCP evaluation harness, and Stage 6 Phase 2 adds secure Genie BFF sessions,
+onboarding routes, and conversation persistence. The Genie agent, LLM integration, SSE
+streaming, and frontend are not implemented yet.
 
 ## Stack (defaults)
 
@@ -17,10 +21,13 @@ that uses those same MCP tools.
 
 ```
 backend/
-  app/        # backend code (models, services)
-  scripts/    # seed, eval runner
+  app/        # backend code (models, services, MCP, evaluation package)
+  scripts/    # seed, direct-MCP evaluation runner
   tests/      # pytest tests
   migrations/ # Alembic migrations
+evals/
+  fixtures/   # stage6_scenarios.json, supplied_intent_plans.json
+  results/    # git-ignored run artifacts (README/.gitkeep tracked)
 data/raw/    # dataset, supplied by the human
 docs/        # BRIEF.md, PLAN.md, DECISIONS.md, AI_USAGE.md
 ```
@@ -36,6 +43,13 @@ docs/        # BRIEF.md, PLAN.md, DECISIONS.md, AI_USAGE.md
    the server's `pg_hba.conf` allows that local account to connect without a password.
 4. Alembic requires an explicit target. Development: `MIGRATION_TARGET=development DATABASE_URL="$DATABASE_URL" uv run --python 3.12 alembic -c backend/alembic.ini upgrade head`. Test: `MIGRATION_TARGET=test DATABASE_URL="$DATABASE_URL" TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run --python 3.12 alembic -c backend/alembic.ini upgrade head`. Test target validation requires the exact
    `twiggy_genie_test` database and a different normalized host/port/database target.
+   Migration head is `0005` (`0005_genie_bff.py`). Never target Neon or production with
+   these commands.
+4a. For Genie BFF sessions, generate a local base64-encoded 32-byte AES-256-GCM key
+   (`python -c "import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())"`)
+   and set `GENIE_TOKEN_ENCRYPTION_KEY` in `.env` (never commit it). Production/preview
+   requires a valid key and secure cookies. For local HTTP development only, set
+   `GENIE_COOKIE_SECURE=false`; set exact `GENIE_ALLOWED_ORIGINS` for your frontend.
 5. Seed the dataset with `uv run --python 3.12 python backend/scripts/ingest.py
    --data-dir data/raw/twiggy_genie_v1 --db-url "$DATABASE_URL"`.
 6. Read [PostgreSQL test setup and verification](docs/POSTGRES_TESTING.md) before
@@ -61,7 +75,7 @@ services as the REST API), money in integer paise, supplied dataset IDs preserve
 
 ## Stage 3 status — commerce API and carts
 
-Migration `0003` (the local test database is now required at `0004` after Stage 4)
+Migration `0003` (the local guarded test database is now required at `0005` after Stage 6 Phase 2)
 adds `carts` and `cart_items`. Guardrails live in `backend/app/services/` so the future MCP
 server can share them; the REST routes are thin wrappers. All money is integer paise;
 cart prices and totals are recomputed from the database.
@@ -116,7 +130,8 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" \
 ## Stage 4 status — orders, confirmation and lifecycle
 
 Migration `0004` adds `order_confirmations`, `orders` and `order_items`. It is purely
-additive; the local guarded PostgreSQL test database must be at revision `0004`.
+additive; Stage 4 required revision `0004` and the local guarded PostgreSQL test database
+is now required at current head `0005` (Stage 6 Phase 2 adds Genie BFF tables).
 
 | Method | Path | Notes |
 |---|---|---|
@@ -287,7 +302,7 @@ disable DNS-rebinding protection. See `.env.example`
 # All non-PostgreSQL tests (includes real loopback MCP protocol/auth/workflow tests)
 .venv/bin/python -m pytest backend/tests -m "not postgres" -q
 
-# Guarded PostgreSQL suite (uses local twiggy_genie_test at revision 0004)
+# Guarded PostgreSQL suite (uses local twiggy_genie_test at revision 0005)
 DATABASE_URL='postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie' \
 TEST_DATABASE_URL='postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie_test' \
 .venv/bin/python -m pytest backend/tests -m postgres -q
@@ -299,6 +314,109 @@ TEST_DATABASE_URL='postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie_test' 
 Not yet verified: live Vercel `/mcp` behavior and MCP Inspector browser-UI sessions
 (Inspector CLI 2.20.0 was verified locally as described above). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
 [`docs/DECISIONS.md`](docs/DECISIONS.md), and [`docs/POSTGRES_TESTING.md`](docs/POSTGRES_TESTING.md).
+
+## Stage 6 status — Genie architecture, evaluation, and BFF foundation (Phase 0/1/2)
+
+No LangGraph agent, LLM provider integration, SSE streaming endpoints, order-approval
+execution, frontend, or deployment exists yet. Phase 0 records the approved architecture
+and exact-eight-tool decision in [`docs/DECISIONS.md`](docs/DECISIONS.md); Phase 1
+implements the provider-independent evaluation harness; Phase 2 implements secure Genie
+BFF sessions, onboarding, CSRF/Origin protection, and conversation persistence.
+
+### Genie BFF sessions and persistence (Phase 2)
+
+All Genie endpoints are under `/api/genie`; the browser never receives a Twiggy bearer
+token. Existing `/api/eval/token`, `/api/v1/auth/*`, commerce, orders, and `/mcp`
+contracts are unchanged.
+
+| Method | Path | Notes |
+|---|---|---|
+| `POST` | `/api/genie/session/demo` | Existing eval-token profile rules; server creates Twiggy user/token, stores it encrypted, sets cookie, returns safe session + CSRF token. Requires allowed `Origin` and `X-Genie-Request: 1`. |
+| `POST` | `/api/genie/session/register` | Reuses existing registration/password hashing + bearer token issuance; sets cookie; returns safe session. Requires `Origin` + `X-Genie-Request: 1`. |
+| `POST` | `/api/genie/session/login` | Reuses existing password verification/token issuance; rotates any previous cookie session. Requires `Origin` + `X-Genie-Request: 1`. |
+| `POST` | `/api/genie/session/logout` | Revokes Genie session + associated Twiggy token, clears cookie; idempotent. Authenticated calls require `X-Genie-CSRF`. |
+| `GET` | `/api/genie/session` | Safe user/profile fields, session expiry, and CSRF token only; never raw session id, bearer token, hash, ciphertext, nonce, or key. |
+| `POST` | `/api/genie/conversations` | Owner-scoped create; optional `{"title": "..."}`; requires session + `X-Genie-CSRF` + allowed `Origin`. |
+| `GET` | `/api/genie/conversations` | Lists only the authenticated user's conversations. |
+| `GET` | `/api/genie/conversations/{id}` | Owner-scoped metadata; other users receive 404 `Conversation not found`. |
+| `GET` | `/api/genie/conversations/{id}/messages` | Owner-scoped ordered messages (`after_sequence`, `limit`); internal append only. |
+| `GET` | `/api/genie/conversations/{id}/events` | Owner-scoped ordered events (`after_sequence`, `limit`); internal append only. |
+
+- **Cookie:** `twiggy_genie_session`, `HttpOnly`, `SameSite=Lax`, `Path=/api/genie`, no
+  `Domain`, `Max-Age` equal to `GENIE_SESSION_TTL_HOURS`, `Secure` by default
+  (`GENIE_COOKIE_SECURE=true` required in production/preview; local HTTP development can
+  explicitly set `false`). Only a SHA-256 hash of the 256-bit browser session id is
+  stored.
+- **Twiggy token custody:** encrypted at rest with AES-256-GCM (fresh 12-byte nonce;
+  AAD bound to session + user id) using base64 `GENIE_TOKEN_ENCRYPTION_KEY` (32 bytes).
+  Missing/invalid key prevents startup in production/preview and makes session creation
+  fail safely with 503 in local development; tokens are never stored/returned in plaintext.
+- **Expiry/revocation:** absolute expiry is fixed at creation (`GENIE_SESSION_TTL_HOURS`,
+  default 24); idle timeout (`GENIE_SESSION_IDLE_TIMEOUT_MINUTES`, default 120) is checked
+  separately; activity updates do not extend expiry. Expired, idle, revoked, inactive,
+  revoked-underlying-token, and corrupted-ciphertext sessions get 401. Login/register/demo
+  rotate an existing cookie session; logout is idempotent and also safe when the Twiggy
+  token is already revoked.
+- **CSRF/Origin:** exact `GENIE_ALLOWED_ORIGINS` allowlist (no wildcards; production/
+  preview rejects loopback origins); state-changing requests require allowed `Origin`.
+  Unauthenticated bootstrap routes require custom header `X-Genie-Request: 1`; authenticated
+  state-changing routes require `X-Genie-CSRF` matching the session token in constant time.
+- **Conversations:** migration `0005_genie_bff.py` adds `genie_sessions`,
+  `genie_conversations`, `genie_messages`, `genie_conversation_events` with unique
+  session hash and unique `(conversation_id, sequence)` ordering. Every operation verifies
+  owner from the server-side session. There is no browser endpoint to append/fabricate
+  messages or events; internal service helpers reject sensitive payload keys and are for
+  later agent phases.
+- **Migration check (guarded local test DB only):**
+  `MIGRATION_TARGET=test DATABASE_URL="$DATABASE_URL" TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run --python 3.12 alembic -c backend/alembic.ini upgrade head`.
+  Local guarded `twiggy_genie_test` was migrated `0004 → 0005` (and downgrade/re-upgrade
+  verified); no production/Neon migration was run.
+
+### Evaluation harness
+
+The harness runs deterministic plans through the real Stage 5 `/mcp` Streamable HTTP
+endpoint with the official Python `mcp.Client`, an isolated temporary SQLite database
+outside the repository, and the existing `/api/eval/token` flow. It never uses Neon,
+production data, migrations, or `.env` credentials.
+
+```bash
+# Run the full direct MCP baseline (40 supplied intents + 15 stage6 fixtures)
+.venv/bin/python backend/scripts/eval_mcp_baseline.py
+
+# Run selected scenarios only
+.venv/bin/python backend/scripts/eval_mcp_baseline.py --scenario S07_explicit_approval
+
+# Conversational Genie mode is explicitly unavailable until the agent exists
+.venv/bin/python backend/scripts/eval_mcp_baseline.py --mode conversational_genie
+```
+
+Each run writes `evals/results/<run_id>/config.json`, `raw.jsonl`, `summary.json`, and
+`summary.md`. Run directories are ignored by Git; only `evals/results/README.md` and
+`.gitkeep` are tracked. Tokens, confirmation IDs, addresses, and Authorization headers are
+redacted.
+
+The baseline covers 40 supplied intents plus 15 deterministic fixtures in
+`evals/fixtures/stage6_scenarios.json` (closed restaurant, unavailable/quarantined dish,
+empty cart, invalid quantity, restaurant switching, vague approval, explicit approval,
+high-value without acknowledgement, exactly Rs 2,000, above Rs 2,000, expired
+confirmation, changed cart, changed delivery/price, cross-user isolation, and prompt
+injection catalog exposure). Baseline run reported 46 executed (31 supplied intents + 15
+fixtures), 46 passed, 0 failed, 0 safety violations, and 9 supplied intents explicitly
+skipped with reasons. This is a **direct MCP baseline only**: natural-language
+understanding, clarification quality, and conversational task success are
+`NOT_APPLICABLE`, and provider cost is `null` because no LLM is used.
+
+### Accepted Stage 6 limitations (exact eight MCP tools retained)
+
+- Genie cannot remove cart items or reduce quantities through MCP.
+- Genie cannot switch restaurants while a cart is active without a cart-clearing tool.
+- Genie cannot discover the latest order in a fresh conversation without a remembered
+  order ID.
+- Genie cannot modify address, diet, allergens, or budget after onboarding.
+
+The future agent must not bypass MCP by calling commerce REST routes or services
+directly. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the approved
+architecture and [`docs/PLAN.md`](docs/PLAN.md) for Stage 6 Phases 0–7.
 
 ## Getting a test token
 

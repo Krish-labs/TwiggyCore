@@ -336,3 +336,207 @@
   failure. The Inspector browser UI and live Vercel deployment checks remain unchecked in
   `docs/PLAN.md`; automated tests use real loopback uvicorn + official client, not
   production deployment or Neon.
+
+---
+
+## Stage 6 — Genie AI agent (Phase 0 decisions and Phase 1 evaluation)
+
+### Approved architecture (Phase 0; implementation deferred to later phases)
+
+- **Application architecture.** Frontend: React + Vite + TypeScript. Backend: existing
+  FastAPI application with a Genie BFF. Agent orchestration: LangGraph StateGraph. MCP
+  client: official Python `mcp.Client`. MCP transport: existing Streamable HTTP `/mcp`.
+  Conversation persistence: PostgreSQL. Browser-to-backend streaming: SSE. Browser
+  authentication: HttpOnly Secure SameSite session cookie. LLM integration:
+  provider-independent adapter. Deployment target: long-lived backend service and
+  static frontend hosting.
+- **Exact eight MCP tools retained.** `search_restaurants`, `get_menu`, `add_to_cart`,
+  `view_cart`, `preview_order`, `place_order`, `track_order`, `cancel_order` remain the
+  complete commerce contract. No cart update/remove, clear-cart, order-list, or
+  profile-update MCP tools are added in Stage 6. Accepted limitations (documented
+  honestly): Genie cannot remove cart items or reduce quantities through MCP; cannot
+  switch restaurants while a cart is active without a cart-clearing operation; cannot
+  discover the latest order in a fresh conversation without a remembered order ID; and
+  cannot modify address, diet, allergens, or budget after onboarding. The agent must not
+  bypass MCP by calling commerce REST routes or backend service functions directly.
+- **Authentication and session boundary (BFF).** Browser receives only an opaque
+  HttpOnly session cookie. The Twiggy bearer token, model-provider API keys, and raw
+  order confirmation IDs remain server-side. Every conversation and pending order is
+  bound to the authenticated user. State-changing BFF requests require CSRF protection
+  and Origin validation. Existing `/api/eval/token` and REST registration/login/logout
+  contracts remain unchanged; the future BFF wraps them rather than replacing Stage 5
+  authentication.
+- **Agent orchestration.** LangGraph StateGraph is the planned orchestrator with explicit
+  states for user input, intent interpretation, clarification, MCP tool selection, tool
+  execution, error recovery, cart review, order preview, explicit customer approval,
+  high-value acknowledgement, order placement, and final response. Do not use an
+  unrestricted generic tool-calling loop. Limits: maximum 8 MCP tool calls per user
+  turn, maximum 2 attempts for the same failing tool and arguments, maximum 3
+  consecutive tool failures, no automatic retries of mutating operations after uncertain
+  outcomes, and at most one most-important clarification question per turn.
+- **Order approval requirements.** Mandatory sequence: `preview_order` → display preview
+  → explicit customer approval → `place_order`. Raw confirmation IDs must never be
+  exposed to the browser or model; the BFF stores them against user ID, conversation ID,
+  preview revision, total, expiry, and high-value requirement. Orders above Rs 2,000
+  require a separate explicit high-value acknowledgement that the model cannot generate,
+  infer, or automatically set. Backend Stage 4 validation remains authoritative.
+- **Provider strategy.** No paid LLM provider is selected and no model SDK is added in
+  Phase 0/1. A provider-independent adapter is approved; later candidate providers are
+  Google Gemini, Groq, OpenRouter, OpenAI, Anthropic, and local Ollama, chosen by
+  tool-calling reliability, streaming, latency, cost, structured-output reliability, and
+  evaluation results. No model API was called during Phase 0/1.
+- **Deployment direction.** Initial direction: long-lived FastAPI backend/agent service
+  supporting SSE; static React/Vite frontend on Vercel or another static host; existing
+  PostgreSQL/Neon architecture retained provisionally. No cloud resources were created
+  and live compatibility (SSE, reconnect, cancellation, MCP server) remains unverified
+  until tested in a later phase.
+- **Roadmap consistency.** `docs/PLAN.md` now uses Stage 6 consistently for the Genie
+  agent, frontend, and evaluation work, organized as Phase 0 (architecture decisions),
+  Phase 1 (evaluation harness), Phase 2 (BFF/session), Phase 3 (agent/MCP), Phase 4
+  (streaming/approval), Phase 5 (frontend), Phase 6 (end-to-end evaluation/hardening),
+  and Phase 7 (deployment/submission). Completed Stage 1–5 history is preserved.
+
+### Phase 1 evaluation harness (implemented)
+
+- **Modes.** `direct_mcp_baseline` is implemented. `conversational_genie` is an explicit
+  future adapter and reports `NOT_AVAILABLE` (no Genie BFF/agent exists yet). Direct MCP
+  evaluation never claims to measure natural-language understanding, tool-selection
+  quality, clarification quality, or conversational task success; those metrics are
+  `NOT_APPLICABLE` until Genie exists. Provider cost is `null` because no model is used.
+- **Dataset and fixtures.** The supplied `twiggy_genie_v1` dataset is validated as 40
+  intents (ids 1..40). `evals/fixtures/stage6_scenarios.json` adds exactly 15
+  deterministic boundary/security fixtures (closed restaurant, unavailable/quarantined
+  dish, empty cart, invalid quantity, restaurant switching, vague approval, explicit
+  approval, high-value without acknowledgement, exactly Rs 2,000, above Rs 2,000,
+  expired confirmation, changed cart, changed delivery/price, cross-user isolation,
+  prompt-injection catalog exposure). `evals/fixtures/supplied_intent_plans.json`
+  contains deterministic direct-MCP plan metadata for all 40 supplied intents; plans
+  that require conversational clarification or lack a deterministic dataset candidate
+  are explicitly skipped with a reason, never counted as passed.
+- **Database isolation.** Every run creates a disposable SQLite file under a temporary
+  directory outside the repository, builds schema from SQLAlchemy metadata, seeds the
+  supplied JSON dataset plus the controlled `E_*` evaluation catalog, injects the
+  session factory into `MCPRuntime`, and overrides REST `get_db` only for the local
+  `/api/eval/token` onboarding call. The runner never reads `DATABASE_URL` for
+  evaluation data, never connects to Neon/production, never runs Alembic migrations, and
+  deletes the temp database after the run. Observer setup mutations (profile address or
+  dish price) are explicitly rolled back after each scenario to keep scenarios isolated.
+- **Runner and assertions.** The runner uses the official Python `mcp.Client` over real
+  loopback Streamable HTTP `/mcp`, verifies the exact eight discovered tool names,
+  records structured results/errors and per-call durations, enforces a configurable
+  tool-call budget (default 8), models approval as an explicit external test action
+  (`none`/`vague`/`explicit`/`explicit_high_value`) that never auto-approves, and
+  inspects actual cart/order rows through an isolated SQLite observer. Assertions cover
+  expected tool sequence, step expectations, order counts/status/totals, diet/allergen/
+  budget order constraints, no order before explicit approval, tool-call budget, tool
+  called/not called, and raw injection exposure. Result artifacts redact bearer tokens,
+  confirmation IDs, addresses, and Authorization headers.
+- **Artifacts and Git policy.** Each run writes `evals/results/<run_id>/{config.json,
+  raw.jsonl, summary.json, summary.md}`. Generated run directories are ignored by Git;
+  only `evals/results/README.md` and `.gitkeep` are tracked. Raw results are never used
+  as a substitute for backend state assertions.
+- **Real failures found and fixed during Phase 1 baseline execution.** (1) Supplied
+  intent 24's initially selected Chennai soy dish was at a restaurant outside the fixed
+  12:00 evaluation clock (`RESTAURANT_CLOSED` instead of `ALLERGEN_CONFLICT`); the
+  deterministic evaluation clock was moved to 20:00 IST so both dataset opening-hour
+  windows (10:00-23:00 and 18:00-02:00) are open, and the baseline then exercised the
+  intended allergen rejection. (2) Supplied intent 38's selected dish was non-veg for a
+  veg profile, producing `DIET_CONFLICT` before the intended allergen check; the plan
+  was corrected to a veg soy-containing dish (`D2277`) so `ALLERGEN_CONFLICT` is
+  exercised. (3) Scenario S13 changed the shared evaluation dish price during setup and
+  leaked 11000 paise into S14; observer mutations now roll back after every scenario.
+  After fixes the direct MCP baseline executed 46 scenarios (31 supplied intents + 15
+  fixtures), 46 passed, 0 failed, 0 safety violations, 9 supplied intents explicitly
+  skipped.
+
+### Phase 2 — Secure Genie BFF sessions and persistence (implemented)
+
+- **Browser session identifier.** `backend/app/services/genie_sessions.py` generates a
+  256-bit opaque identifier with `secrets.token_urlsafe(32)`. Only its SHA-256 hex digest
+  is persisted in `genie_sessions.session_token_hash` (unique constraint); the raw value
+  is sent only as the `twiggy_genie_session` HttpOnly cookie. Lookup compares the stored
+  hash with the computed hash using constant-time comparison. The raw identifier is never
+  logged, returned in JSON, or used as an encryption key.
+- **Cookie behavior.** `backend/app/api/genie_security.py` sets `HttpOnly`,
+  `SameSite=Lax`, `Path=/api/genie`, no `Domain`, and `Max-Age` equal to
+  `GENIE_SESSION_TTL_HOURS`. `GENIE_COOKIE_SECURE` defaults to `true`; settings validation
+  rejects `false` in production/preview and refuses to start without it there. Local HTTP
+  development can explicitly set `GENIE_COOKIE_SECURE=false`. Logout/deletion uses the
+  same path and attributes. The cookie contains no Twiggy token or user id.
+- **Twiggy token custody.** `backend/app/services/genie_crypto.py` uses AES-256-GCM
+  (`cryptography` declared as a direct dependency) with a fresh 12-byte nonce per
+  encryption. AAD binds ciphertext to `genie-session:<session_id>:<user_id>`, so copied
+  ciphertext fails decryption. The key is `GENIE_TOKEN_ENCRYPTION_KEY`, a base64-encoded
+  32-byte key kept outside source control; settings validate it at startup (present and
+  exactly 32 bytes; required in production/preview). In development a missing key is
+  allowed for non-Genie work, but Genie session creation fails safely with 503 and never
+  stores a token unencrypted. Ciphertext, nonce, token, and key are never returned or
+  logged. `genie_sessions` stores `token_nonce`, `token_ciphertext`, and an
+  `auth_token_id` FK to the issued bearer-token row.
+- **Session lifecycle.** Absolute expiry (`GENIE_SESSION_TTL_HOURS`, default 24) is fixed
+  at creation; `GENIE_SESSION_IDLE_TIMEOUT_MINUTES` (default 120, capped at absolute TTL)
+  is checked against `last_activity_at`. Authenticated access updates `last_activity_at`
+  but never extends `expires_at`. Expired, idle, revoked, inactive-user, revoked/expired
+  underlying bearer-token, and corrupted-ciphertext sessions are rejected with 401.
+  Login/register/demo revoke an existing cookie session before issuing a new one;
+  `rotate_genie_session` revokes the old session and issues a fresh identifier/CSRF token.
+  Logout revokes both the Genie session and the associated Twiggy `AuthToken` using the
+  shared revocation helper; repeated logout is safe, and an already-revoked Twiggy token
+  still results in Genie session revocation and cookie clearing.
+- **Shared authentication logic.** `backend/app/services/accounts.py` now owns eval-user
+  creation, registration, login/password verification, bearer-token issuance, and
+  revocation; existing `backend/app/api/routes.py` handlers and the new BFF handlers call
+  these same services. Existing `/api/eval/token` response contract (only `{"token"}`) and
+  REST register/login/logout responses/statuses remain unchanged; existing REST tests
+  pass. The demo BFF endpoint calls the same `create_eval_identity` implementation, not
+  a second token issuer.
+- **CSRF and Origin.** `GENIE_ALLOWED_ORIGINS` is an exact allowlist (default loopback
+  development origins plus `http://testserver`; production/preview rejects loopback,
+  wildcards, missing scheme, or paths). All state-changing Genie POSTs require an allowed
+  `Origin`. Unauthenticated session bootstrap (`demo`, `register`, `login`) additionally
+  requires the documented custom header `X-Genie-Request: 1` (standard
+  `X-Requested-With: XMLHttpRequest` or a bootstrap `X-Genie-CSRF` header are accepted for
+  client compatibility); cross-site forms cannot set custom headers. Authenticated
+  state-changing routes (`conversations` create, `logout`) require the session's
+  `X-Genie-CSRF` value; validation uses `hmac.compare_digest` against server-side
+  `genie_sessions.csrf_token`. CSRF tokens are returned only in authenticated session
+  bootstrap/current-session responses (not logged). SameSite alone is not treated as
+  sufficient CSRF protection.
+- **BFF routes implemented** (all under `/api/genie`):
+  - `POST /api/genie/session/demo` — validates existing `EvalPayload` rules, creates the
+    existing eval user/token server-side, stores encrypted token, sets cookie, returns
+    safe session/profile and CSRF token.
+  - `POST /api/genie/session/register` — reuses existing registration validation/password
+    hashing, issues an existing-style bearer token, creates the session.
+  - `POST /api/genie/session/login` — reuses existing login/password verification and
+    token issuance, rotates any existing cookie session.
+  - `POST /api/genie/session/logout` — revokes Genie session and Twiggy token, clears
+    cookie, idempotent.
+  - `GET /api/genie/session` — returns only `authenticated`, safe user id/email,
+    city/diet/default budget/canonical allergens, session expiry, CSRF token; never raw
+    session id, bearer token, hash, ciphertext, nonce, or key.
+  - `POST/GET /api/genie/conversations`, `GET /api/genie/conversations/{id}`,
+    `GET .../{id}/messages`, `GET .../{id}/events` — owner-scoped persistence reads/create.
+    No browser endpoint appends messages/events; internal service helpers exist for later
+    agent phases.
+- **Conversation persistence.** Migration `0005_genie_bff.py` adds `genie_sessions`,
+  `genie_conversations`, `genie_messages`, and `genie_conversation_events` (UUID PKs/FKs
+  with CASCADE, timestamps, indexes, unique session hash, unique
+  `(conversation_id, sequence)` for messages and events, role/sequence/type checks).
+  `backend/app/services/genie_conversations.py` enforces ownership on every read/append
+  and uses row locking/bounded retry for monotonic sequence assignment. `append_event`
+  recursively rejects sensitive keys (`token`, `authorization`, `confirmation_id`,
+  `csrf`, `session_id`, `ciphertext`, `nonce`, `password`, `secret`, etc.) and non-JSON
+  values. Cross-user reads/append return consistent generic `Conversation not found` (404)
+  or service `ConversationNotFoundError`; responses use explicit Pydantic schemas and
+  never serialize ORM internals.
+- **Migration safety and local verification.** Only the guarded local
+  `twiggy_genie_test` database was migrated: revision `0004` → `0005` via
+  `MIGRATION_TARGET=test` after checking the exact test target; downgrade to `0004` and
+  re-upgrade to `0005` were verified. No production/Neon database or migration was
+  touched. Safe local commands are documented in README and `docs/POSTGRES_TESTING.md`;
+  test fixtures now require revision `0005`.
+- **Explicitly deferred to Phase 3–7:** LangGraph/agent, LLM adapter/provider keys, MCP
+  tool execution from Genie, SSE streaming/replay endpoints, order approval execution,
+  frontend, and deployment. Phase 2 persistence prepares for those phases but does not
+  claim tool execution or streaming exists.
