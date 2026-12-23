@@ -31,6 +31,3 @@ target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
-
-[tool.vercel]
-entrypoint = "backend.app.main:app"

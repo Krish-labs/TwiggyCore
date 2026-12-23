@@ -281,8 +281,8 @@ errors (`RESTAURANT_NOT_FOUND`, `DISH_NOT_FOUND`, `ALLERGEN_CONFLICT`, `BUDGET_E
 `CART_EMPTY`, `CONFIRMATION_EXPIRED`, `CART_CHANGED`, `DELIVERY_DETAILS_CHANGED`,
 `HIGH_VALUE_ACKNOWLEDGEMENT_REQUIRED`, `ORDER_NOT_CANCELLABLE`, `INTERNAL_ERROR`) returned
 `isError=true` with visible code, message and safe details and no output-schema
-validation failure. The Inspector browser UI and a live Vercel deployment have not been
-tested. Automated tests use the official MCP Python client over a real loopback uvicorn
+validation failure. The Inspector browser UI and any deployed `/mcp` endpoint have not
+been tested. Automated tests use the official MCP Python client over a real loopback uvicorn
 server.
 
 ### Transport security configuration
@@ -311,7 +311,7 @@ TEST_DATABASE_URL='postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie_test' 
 .venv/bin/ruff format --check --no-cache backend
 ```
 
-Not yet verified: live Vercel `/mcp` behavior and MCP Inspector browser-UI sessions
+Not yet verified: deployed `/mcp` behavior and MCP Inspector browser-UI sessions
 (Inspector CLI 2.20.0 was verified locally as described above). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
 [`docs/DECISIONS.md`](docs/DECISIONS.md), and [`docs/POSTGRES_TESTING.md`](docs/POSTGRES_TESTING.md).
 
@@ -322,8 +322,8 @@ direct MCP baseline; Phase 2 provides secure sessions and persistence; Phase 3 a
 bounded LangGraph agent, official MCP client adapter, provider-independent model interface,
 and deterministic conversational evaluation. Phase 4 adds durable user approval and
 high-value acknowledgement, MCP-only placement, idempotent turns, and SSE replay. Phase 5
-adds a responsive React/Vite client and deterministic frontend tests. Phase 6 evaluation
-and Phase 7 deployment remain out of scope.
+adds a responsive React/Vite client and deterministic frontend tests. Phase 7 deployment
+preparation is documented below; hosting and live-link verification remain open.
 
 ### Phase 5 frontend
 
@@ -340,9 +340,12 @@ Vite proxies `/api` to `http://127.0.0.1:8000` by default. Set the non-secret
 `GENIE_API_PROXY_TARGET` environment variable to change the local proxy. For a separate
 API origin, set public `VITE_API_BASE_URL`; the BFF must explicitly allow that exact
 Origin, and the cookie attributes must support the selected same-site topology.
-Same-origin hosting is recommended: serve `frontend/dist` and proxy `/api/*` to the
-long-lived FastAPI application. Keep SSE traffic on the same backend process because
-Phase 4 workers are in-process. No deployment configuration or public URL is included.
+FastAPI serves `frontend/dist` after registered API routes and before the existing
+root-mounted MCP app. Its guarded GET fallback excludes `/mcp`, `/api/*`, `/health/*`,
+`/docs`, `/openapi.json`, and `/redoc`; unmatched paths with file extensions return 404.
+Keep SSE traffic on one backend process because Phase 4 workers are in-process. A
+Dockerfile builds both frontend and backend into one long-running image. No provider or
+public URL is configured.
 
 The app supports demo/register/login/session restore/logout, conversation history,
 restaurant/menu cards from sanitized persisted tool results, confirmed cart snapshots,
@@ -502,3 +505,118 @@ curl -X POST http://127.0.0.1:8000/api/eval/token \
 The response is `{"token": "..."}`. Each call creates a new user.
 `budget` is in rupees, `address` is optional, and unknown fields are rejected.
 Send the token as `Authorization: Bearer <token>`. Do not commit or share tokens.
+
+## Production deployment preparation
+
+The Dockerfile builds the locked React/Vite client on Node 22 and runs FastAPI on Python
+3.12 with one Uvicorn worker. The process is non-root, receives SIGTERM for graceful
+shutdown, uses a 90-second keep-alive and allows 30 seconds for graceful shutdown. Set the
+host/container stop grace to at least 30 seconds (the example uses 35). Its container
+health check calls `/health/ready`, including the database check.
+
+```sh
+docker build -t twiggy-genie:local .
+docker run --rm --stop-timeout 35 -p 8000:8000 \
+  -e APP_ENV=production -e DATABASE_URL -e TOKEN_SECRET \
+  -e RATE_LIMIT_HMAC_SECRET -e GENIE_TOKEN_ENCRYPTION_KEY \
+  -e GENIE_ALLOWED_ORIGINS -e GENIE_MCP_URL \
+  -e MCP_ALLOWED_HOSTS -e MCP_ALLOWED_ORIGINS \
+  -e GENIE_LLM_PROVIDER -e GENIE_LLM_MODEL \
+  -e GENIE_LLM_API_KEY -e GENIE_LLM_BASE_URL twiggy-genie:local
+```
+
+Each `-e NAME` reads an already-set shell variable. Do not put secrets in build arguments,
+images, frontend variables, source files, or chat. Inject secrets using the provider
+secret store. Keep `PORT=8000` with `GENIE_MCP_URL=http://127.0.0.1:8000/mcp`, or align
+both with the host's required port. Configure exact MCP hosts/origins and the exact
+public `GENIE_ALLOWED_ORIGINS`. The reverse proxy must pass `text/event-stream` without
+buffering and have an idle/read timeout longer than the 15-second SSE heartbeat. Do not
+scale workers or instances: turns are in-process and do not resume automatically after a
+restart. `TRUSTED_PROXY_PROVIDER` supports only `none` and `vercel`; do not trust generic
+forwarded-IP headers. For non-Vercel hosting, verify rate-limit behavior behind its proxy.
+
+### Production environment checklist
+
+| Variable | Required configuration |
+|---|---|
+| `APP_ENV` | `production` |
+| `DATABASE_URL` | Dedicated hosted PostgreSQL URL, TLS where supported; not `twiggy_genie_test` |
+| `TOKEN_SECRET` | Fresh random, at least 32 characters, non-placeholder |
+| `RATE_LIMIT_HMAC_SECRET` | Separate fresh random secret, at least 32 characters |
+| `GENIE_TOKEN_ENCRYPTION_KEY` | Base64 encoding of exactly 32 random bytes; never reuse a development key |
+| `GENIE_ALLOWED_ORIGINS` | Exact public HTTPS app origin, without path or wildcard |
+| `GENIE_COOKIE_SECURE` | `true`; production validation rejects `false` |
+| `GENIE_MCP_URL` | Internal MCP URL, normally `http://127.0.0.1:8000/mcp` |
+| `MCP_ALLOWED_HOSTS` | Exact internal host and exact public MCP hostname/port; no production wildcard |
+| `MCP_ALLOWED_ORIGINS` | Exact permitted origin(s); no wildcard |
+| `GENIE_LLM_PROVIDER` | `openai_compatible` only after provider authorization |
+| `GENIE_LLM_MODEL` | Exact provider model identifier |
+| `GENIE_LLM_API_KEY` | Provider secret in secret manager; never expose as `VITE_*` |
+| `GENIE_LLM_BASE_URL` | Provider's API base URL |
+
+Also set `GENIE_SESSION_TTL_HOURS` (default 24),
+`GENIE_SESSION_IDLE_TIMEOUT_MINUTES` (120), `GENIE_MCP_TIMEOUT_SECONDS` (30),
+`GENIE_LLM_TIMEOUT_SECONDS` (30), and `PORT` (8000) deliberately. Token expiry and
+rate-limit settings are `TOKEN_LIFETIME_HOURS`, `EVAL_TOKEN_LIFETIME_HOURS`,
+`EVAL_RATE_LIMIT`, `AUTH_RATE_LIMIT`, and `RATE_LIMIT_WINDOW_SECONDS`; retain reviewed
+defaults unless changed deliberately. Agent budget/history
+settings use their validated defaults unless deliberately changed:
+`GENIE_MAX_TOOL_CALLS_PER_TURN`, `GENIE_MAX_IDENTICAL_TOOL_ATTEMPTS`,
+`GENIE_MAX_CONSECUTIVE_TOOL_FAILURES`, `GENIE_MAX_MODEL_CALLS_PER_TURN`,
+`GENIE_HISTORY_MESSAGE_LIMIT`, `GENIE_HISTORY_CHAR_LIMIT`, and
+`GENIE_MAX_USER_MESSAGE_CHARS`. There is no logging-level environment setting; logs go to
+stdout at INFO. `MIGRATION_TARGET=production` is for the migration job only.
+
+### Production migration and dataset seeding
+
+These instructions have not been run against a hosted target. Before running them,
+provision an isolated PostgreSQL database, verify its redacted provider/project/database
+identity and region, TLS, backup/retention, and connection limits, then have the exact
+target reviewed. Do not use `TEST_DATABASE_URL` or the local test database. A verified
+production migration target must be non-loopback PostgreSQL and use `APP_ENV=production`.
+
+With the production secret manager injecting the reviewed `DATABASE_URL`:
+
+```sh
+APP_ENV=production MIGRATION_TARGET=production uv run --frozen --python 3.12 \
+  alembic -c backend/alembic.ini upgrade head
+```
+
+The explicit target rejects non-production mode, loopback hosts, non-PostgreSQL drivers,
+and the known test database name before connecting. Current migration head is `0006`.
+Verify the migration log and `alembic_version` before seeding. Do not downgrade a live
+database as a routine rollback; use a forward fix or the provider's reviewed backup
+recovery process.
+
+The existing transactional ingest script verifies manifest checksums and JSON/CSV parity.
+It also marks source records missing from the dataset unavailable, so review the target
+and source version first. Mount the supplied data directory read-only in a controlled
+migration runner and inject the same reviewed `DATABASE_URL` secret without printing it:
+
+```sh
+APP_ENV=production uv run --frozen --python 3.12 \
+  python backend/scripts/ingest.py --data-dir data/raw/twiggy_genie_v1
+```
+
+Verify restaurant, dish, and allergen counts using read-only queries afterward. The
+manifest expects 120 restaurants and 3,000 dishes; hosted counts are not verified. Do not
+reset or destructively seed a database.
+
+### Deployment state
+
+The local image built and its route smoke checks passed. There is no connected hosting
+account and no image was deployed. No hosted database was accessed. The LLM provider/model
+are unconfigured until separately authorized and injected through secret management. No
+public URL or live journey exists.
+
+### Hosting options reviewed (2026-12-23; not selected)
+
+| Option | Verified fit and listed cost | Unresolved concern |
+|---|---|---|
+| Fly.io Machines + Managed Postgres | Long-running Docker Machines, private networking, and Managed Postgres in Singapore. Published Singapore compute is $2.78/month for shared-cpu-1x/256 MB or about $5.57/month for shared-cpu-2x/512 MB; Developer Postgres is $4/month. 512 MB + DB is about $9.57/month before egress, taxes, and other usage. India egress is listed at $0.12/GB. | Memory sizing is untested; Developer Postgres pauses when idle, has 256 MB nodes and no PITR. Free $5 monthly usage requires a card and does not cover the 512 MB + database floor. |
+| Render Docker Web Service + Postgres | Supports Docker, Singapore region, private networking, HTTPS, and a configurable `PORT`. Published entry compute is $6/month for 256 MB; listed smallest Postgres is $6/month for 256 MB, before storage/usage. | 256 MB sizing is untested. Free web services spin down after 15 idle minutes; free Postgres expires after 30 days, so free tiers do not meet the live-link availability requirement. |
+
+Prices are provider-published USD list prices checked on 2026-12-23; they are not a quote
+for this workload or account. The Docker image was locally built, but no hosting CLI/account
+is connected, no provider was selected, and no resources were provisioned. Sources:
+[Fly Machines and Postgres pricing](https://fly.io/pricing/), [Fly Managed Postgres regions and plans](https://fly.io/mpg/), [Render pricing](https://render.com/pricing), [Render free limits](https://render.com/docs/free), [Render regions](https://render.com/docs/regions).

@@ -8,7 +8,10 @@ from sqlalchemy import engine_from_config, pool
 # Make the repository root importable so `backend.app.models` resolves.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from backend.app.core.db_urls import validate_test_database_urls  # noqa: E402
+from backend.app.core.db_urls import (  # noqa: E402
+    validate_production_migration_target,
+    validate_test_database_urls,
+)
 from backend.app.models import Base  # noqa: E402,F401
 
 config = context.config
@@ -24,8 +27,17 @@ if target == "development":
 elif target == "test":
     db_url = os.environ.get("TEST_DATABASE_URL")
     validate_test_database_urls(os.environ.get("DATABASE_URL"), db_url)
+elif target == "production":
+    db_url = validate_production_migration_target(
+        os.environ.get("APP_ENV"), os.environ.get("DATABASE_URL")
+    ).render_as_string(hide_password=False)
 else:
-    raise RuntimeError("MIGRATION_TARGET must be explicitly set to development or test")
+    raise RuntimeError(
+        "MIGRATION_TARGET must be explicitly set to development, test, or production"
+    )
+if target != "production":
+    if not db_url:
+        raise RuntimeError(f"DATABASE_URL is required for {target} migrations")
 config.set_main_option("sqlalchemy.url", db_url.replace("%", "%%"))
 
 target_metadata = Base.metadata

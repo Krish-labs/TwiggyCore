@@ -92,7 +92,7 @@ The tools never set this flag automatically and never combine preview and placem
   a temporary local SQLite-backed server; all eight tools' success outputs validated
   against their declared schemas and representative structured business errors (including
   `INTERNAL_ERROR`) were shown with `isError=true` and no schema-validation failure. The
-  Inspector browser UI and live Vercel deployment remain unverified. Automated tests
+  Inspector browser UI and any deployed endpoint remain unverified. Automated tests
   exercise the production app over a real loopback uvicorn server with the official MCP
   client.
 
@@ -295,4 +295,44 @@ flowchart LR
   `GENIE_ALLOWED_ORIGINS` and secure cookies server-side. A proxy must support long-lived
   POST SSE responses and avoid buffering. Because workers are in-process, do not distribute
   one turn across stateless backend workers without sticky routing; a process restart still
-  does not resume work. No hosting provider or public URL has been verified.
+  does not resume work. The production Dockerfile builds the React/Vite assets into the
+  Python image and starts one Uvicorn worker. FastAPI registers its guarded GET SPA fallback
+  after every existing router and immediately before the existing root-mounted MCP app.
+  The fallback declines `/mcp`, `/api/*`, `/health/*`, `/docs`, `/openapi.json`, and `/redoc`,
+  so normal API routes and the SDK's GET/POST MCP transport remain in control. Dotted
+  missing assets return 404; extensionless frontend paths receive `index.html`. Provider,
+  proxy behavior, public URL, and production database remain unverified.
+
+### Production process and operations
+
+- **Build:** `Dockerfile` uses Node 22 with `npm ci` for the locked frontend production
+  bundle, Python 3.12 with `uv sync --frozen --no-dev`, and a non-root runtime user. The
+  image has no dataset or secrets. `PORT` defaults to 8000 and must match `GENIE_MCP_URL`
+  for the local official MCP client connection.
+- **Process:** the exec-form shell command replaces itself with Uvicorn, uses exactly one
+  worker, 90-second keep-alive, and 30-second graceful-shutdown timeout. The `SIGTERM`
+  container stop signal allows Uvicorn to drain requests; the host stop grace must be at
+  least 30 seconds. `/health/ready` is used for the
+  container health check and queries PostgreSQL; `/health/live` remains a process-only
+  signal. Do not add replicas while SSE turns remain in-process.
+- **Streaming proxy:** the BFF already sends `Cache-Control: no-cache, no-transform` and
+  `X-Accel-Buffering: no`; the proxy must preserve those semantics, disable buffering, and
+  set a read/idle timeout above the 15-second heartbeat. Local route tests cannot verify a
+  production proxy. Disconnect/replay and `OUTCOME_UNKNOWN` limitations remain unchanged.
+- **Proxy identity:** `TRUSTED_PROXY_PROVIDER` accepts `none` or `vercel`. Do not trust
+  arbitrary forwarded-IP headers. A non-Vercel reverse proxy will appear as the request
+  peer to the existing rate limiter until a provider-specific trust adapter is approved.
+  The app explicitly sets Secure cookies in production and does not need forwarded scheme
+  headers to choose cookie security.
+- **Migration:** Alembic now has an explicit `MIGRATION_TARGET=production` gate. It requires
+  `APP_ENV=production`, a remote PostgreSQL URL, and rejects `twiggy_genie_test`. It does
+  not verify ownership or region; an operator must independently confirm a redacted
+  target identity and approval before running a migration. Current head is `0006`.
+- **Dataset:** production seeding uses the existing `backend/scripts/ingest.py` only. Its
+  input directory is mounted read-only; it verifies the manifest/checksums and JSON/CSV
+  parity before its transactional upsert. Missing source rows are soft-deactivated, so
+  operators must verify source/version and target before running it. No hosted seed or
+  migration has been performed.
+- **Model:** `GENIE_LLM_PROVIDER` defaults to `unconfigured`. Live Genie requires an
+  explicitly selected OpenAI-compatible provider, model, base URL, and server-side API
+  key. No paid calls or provider setup have been performed.

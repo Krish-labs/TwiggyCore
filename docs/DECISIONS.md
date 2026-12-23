@@ -635,3 +635,28 @@
   and CSRF token; it checks Origin when present, otherwise an allowed Referer origin or
   `Sec-Fetch-Site: same-origin`. Mutating approval routes retain the existing required
   Origin + CSRF dependency.
+
+## Stage 6 Phase 7 deployment preparation
+
+- **Same-origin production image.** A multi-stage Docker build runs `npm ci` and the
+  production Vite build, then installs the frozen Python dependencies into one Python 3.12
+  runtime image. FastAPI serves built assets with an explicit GET SPA route placed after
+  all API routers and before the existing root MCP mount. A guarded route matcher declines
+  `/mcp`, `/api/*`, `/health/*`, `/docs`, `/openapi.json`, and `/redoc`; unknown asset-like
+  paths remain 404. A separate frontend host/reverse-proxy topology was not selected because
+  same-origin preserves cookie, Origin, and CSRF behavior with fewer moving parts.
+- **Runtime process.** The container invokes Uvicorn directly with one worker, a 90-second
+  keep-alive and 30-second graceful shutdown. It runs as a non-root user and uses
+  `/health/ready` for container readiness. Multiple workers/instances are rejected for now
+  because active SSE execution is in-process. The proxy must disable SSE buffering and
+  allow reads longer than the 15-second heartbeat. No production proxy has been tested.
+- **Production migrations.** Alembic gained an explicit production target requiring
+  `APP_ENV=production`, a remote PostgreSQL URL and a database other than
+  `twiggy_genie_test`. This prevents accidentally labeling a local/test migration as
+  production, but cannot prove provider ownership or region; target identity still needs
+  an operator review. Alternative: use the development target for production, rejected
+  because the name obscured the target and did not have production-specific checks.
+- **No implicit provider or spend.** Docker assets are provider-neutral. Provider, region,
+  PostgreSQL service, public domain and LLM are not selected or provisioned. The application
+  uses its explicit `unconfigured` LLM default until a provider/model/key are authorized.
+  No hosted database, migration, seeding, paid resource or model call was used.

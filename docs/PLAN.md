@@ -188,12 +188,23 @@ Stage 6 is consistently numbered as Phases 0–7. Stages 1–5 above remain unch
 
 ### Phase 7: Deployment and submission readiness
 
-- [ ] Verify long-lived backend + `/mcp` + SSE + reconnect/cancellation on chosen host; deploy static frontend
-- [ ] Configure exact `MCP_ALLOWED_HOSTS`/`MCP_ALLOWED_ORIGINS`, provider/session secrets server-side, health checks, safe logs
+- [x] Add a production Docker build for locked frontend + FastAPI, non-root runtime, one Uvicorn worker, health check, and same-origin static serving
+- [x] Add guarded SPA route precedence tests for static assets, client routes, existing health/docs routes, and `/mcp` authentication
+- [x] Add a production Alembic target that requires production mode and rejects loopback/test targets; document migration and existing transactional seed commands without executing them
+- [x] Document exact production environment names, single-instance/SSE proxy constraints, current deployment blockers, and no-secret build behavior
+- [ ] Verify long-lived backend + `/mcp` + SSE + reconnect/cancellation through the selected host reverse proxy; provision and deploy only after separate authorization
+- [ ] Configure exact `MCP_ALLOWED_HOSTS`/`MCP_ALLOWED_ORIGINS`, provider/session secrets server-side, health checks, and safe logs on selected host
 - [ ] Update README: setup, `.env.example`, test logins, feature status table, real eval results, AI usage log
-- [ ] Keep `ARCHITECTURE.md` diagram, data model, and trade-offs current
+- [x] Keep `ARCHITECTURE.md` diagram, data model, and trade-offs current
 - [ ] Verify lint/tests with documented commands; public repo, no secrets in history, live link works in incognito, required endpoints/tool names unchanged
 - [ ] Write 3-line summary (max 600 chars) claiming only what works; walkthrough prep (confirmation ID in code, ask-vs-act, one eval failure/fix)
+
+**Preparation complete; live deployment remains blocked.** The hosting account is not
+connected, the provider/database/model are not selected, and no public URL exists. The
+Docker image was built and smoke-tested locally.
+No live requirement is marked verified. Stop at this preparation checkpoint until the
+operator separately authorizes provider access, database use, paid model configuration,
+and deployment.
 
 **Done when:** live link works without the developer, and documented results match actual verified capabilities.
 

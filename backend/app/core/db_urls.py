@@ -45,3 +45,17 @@ def validate_test_database_urls(database_url: str | None, test_database_url: str
     if test_target == dev_target:
         raise DatabaseConfigurationError("TEST_DATABASE_URL must target a different database")
     return test_url
+
+
+def validate_production_migration_target(app_env: str | None, database_url: str | None) -> URL:
+    """Validate production migration intent without connecting or exposing credentials."""
+    if (app_env or "").strip().casefold() != "production":
+        raise DatabaseConfigurationError("APP_ENV=production is required for production migrations")
+    url, (host, _port, database) = _parse_target(database_url, "DATABASE_URL")
+    if host == "loopback":
+        raise DatabaseConfigurationError("production DATABASE_URL must not use a loopback host")
+    if (database or "").casefold() == _TEST_DATABASE:
+        raise DatabaseConfigurationError(
+            "production DATABASE_URL must not target the test database"
+        )
+    return url

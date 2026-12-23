@@ -126,3 +126,39 @@ Two profile invariants are not enforced by the database schema:
 - The profile `city` column has no database check restricting values to the six
   supported cities. API validation normalizes and rejects unsupported cities;
   direct database writes are not constrained to that list.
+
+## Production migration procedure (documentation only)
+
+Production uses a separate hosted PostgreSQL database and must never use the local
+`twiggy_genie_test` target. Before execution, confirm the provider/project/database name,
+region, and hostname from a redacted connection-target view, and get the exact new
+production target reviewed. Configure TLS and backup/retention, and store `DATABASE_URL`
+only in the deployment provider's secret manager. Do not run these commands as part of
+this test guide or against an unverified target.
+
+The explicit migration guard requires `APP_ENV=production`, a remote
+`postgresql+psycopg2` host, and a database name other than `twiggy_genie_test`:
+
+```sh
+APP_ENV=production MIGRATION_TARGET=production uv run --frozen --python 3.12 \
+  alembic -c backend/alembic.ini upgrade head
+```
+
+The current migration revision is `0006`. Verify the migration command and
+`alembic_version` before dataset initialization. Do not downgrade a production database
+for routine rollback; use a forward migration or the provider's reviewed backup
+procedure.
+
+Use only the existing transactional seeder. Its manifest/checksum and JSON/CSV parity
+checks run before changes; rows absent from the source are soft-deactivated, so confirm the
+dataset version and target first. Mount `data/raw/twiggy_genie_v1` read-only and let the
+secret manager inject the reviewed `DATABASE_URL`:
+
+```sh
+APP_ENV=production uv run --frozen --python 3.12 \
+  python backend/scripts/ingest.py --data-dir data/raw/twiggy_genie_v1
+```
+
+Use read-only queries to verify restaurants, dishes, and allergen associations. The
+tracked manifest expects 120 restaurants and 3,000 dishes; hosted counts are currently
+unknown. No production migration or seed has been executed.

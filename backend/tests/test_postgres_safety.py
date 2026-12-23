@@ -1,7 +1,11 @@
 import pytest
 from sqlalchemy.engine import make_url
 
-from backend.app.core.db_urls import DatabaseConfigurationError, validate_test_database_urls
+from backend.app.core.db_urls import (
+    DatabaseConfigurationError,
+    validate_production_migration_target,
+    validate_test_database_urls,
+)
 
 DEV = "postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie"
 TEST = "postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie_test"
@@ -57,3 +61,23 @@ def test_database_selection_ignores_test_url(monkeypatch):
     config = Settings(_env_file=None)
     assert config.database_url == DEV
     assert config.test_database_url == TEST
+
+
+def test_production_migration_target_requires_production_and_remote_postgres():
+    url = validate_production_migration_target(
+        "production", "postgresql+psycopg2://app:secret@db.example.invalid:5432/twiggy_live"
+    )
+    assert url.database == "twiggy_live"
+    with pytest.raises(DatabaseConfigurationError, match="APP_ENV=production"):
+        validate_production_migration_target(
+            "development", "postgresql+psycopg2://app@db.example.invalid:5432/twiggy_live"
+        )
+    with pytest.raises(DatabaseConfigurationError, match="loopback"):
+        validate_production_migration_target(
+            "production", "postgresql+psycopg2://app@127.0.0.1:5432/twiggy_live"
+        )
+    with pytest.raises(DatabaseConfigurationError, match="test database"):
+        validate_production_migration_target(
+            "production",
+            "postgresql+psycopg2://app@db.example.invalid:5432/twiggy_genie_test",
+        )

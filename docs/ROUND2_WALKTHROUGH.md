@@ -30,7 +30,8 @@ It does not claim a public deployment or live-provider run.
    create a fresh turn.
 4. The BFF emits sanitized MCP results for restaurant/menu cards and confirmed cart lines.
    The browser displays only returned fields. It does not call MCP directly, invent prices,
-   or compute an authoritative order total.
+   or compute an authoritative order total. Restaurant/menu discovery is database-backed
+   through the required MCP tools; there is no vector database or separate RAG layer.
 5. An order preview shows the server-provided restaurant, line items, total, and expiry.
    At or below ₹2,000 there is one explicit approval action. Above ₹2,000, the first action
    moves the server state to acknowledgement-required; a separately clicked second action
@@ -48,9 +49,19 @@ It does not claim a public deployment or live-provider run.
   checked by FastAPI.
 - `place_order` is absent from LLM tool registration. Only the trusted backend approval
   service calls it through the official MCP client after the two required user actions.
-- Production should serve the static build and proxy `/api/*` to FastAPI on the same origin.
-  Configure exact allowed Origin and secure cookie settings on the backend. The proxy must
-  pass long-lived POST SSE responses without buffering.
+- `Dockerfile` compiles the frontend and runs it with FastAPI in a Python 3.12 image. The
+  application serves built assets with a guarded SPA fallback after API routers and before
+  the root MCP mount; `/mcp`, `/api/*`, `/health/*`, `/docs`, `/openapi.json`, and `/redoc`
+  are excluded. Uvicorn is configured for one worker, 90-second keep-alive, and 30-second
+  graceful shutdown; set the host stop grace to at least 30 seconds.
+- Configure exact allowed Origin and secure cookie settings on the backend. The proxy must
+  pass long-lived POST SSE responses without buffering, preserve the no-buffer headers,
+  and use a timeout longer than the 15-second heartbeat. No host/provider is selected.
+- `APP_ENV=production` and `MIGRATION_TARGET=production` explicitly gate the documented
+  Alembic command. It rejects loopback and the named test database. Review the redacted
+  production target before running migrations; then run the existing transactional ingest
+  script with the supplied dataset mounted read-only. Neither command was run against a
+  hosted database.
 - SSE workers are in-process. A disconnected browser can replay persisted events, but a
   backend restart does not resume active work. Ambiguous mutations become
   `OUTCOME_UNKNOWN` and must not be retried blindly.
@@ -60,6 +71,10 @@ It does not claim a public deployment or live-provider run.
 - A full browser-to-BFF-to-provider conversation has not been exercised; automated UI tests
   use deterministic mocked fetch/SSE responses. No paid model call was made.
 - No public link was deployed or tested. The mandatory live-link requirement remains open.
+- The Docker image built and local route smoke passed. Route tests exercise static files,
+  SPA fallback, backend health/docs, and MCP auth precedence; no production proxy was tested.
+- The provider/model are unconfigured. A real live journey requires separately authorized
+  provider settings and server-side secret configuration.
 - The existing eight MCP tools do not provide cart removal or quantity reduction, profile
   editing, or latest-order discovery in a fresh conversation. The UI does not fabricate
   those operations.

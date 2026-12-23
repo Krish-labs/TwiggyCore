@@ -1,10 +1,10 @@
 import base64
-import importlib
 import tomllib
 from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from starlette.requests import Request
 
@@ -32,38 +32,59 @@ def _make_request(peer: str | None = "127.0.0.1", headers: dict[str, str] | None
     return Request(scope)
 
 
-def test_pyproject_vercel_entrypoint_resolves_to_fastapi_app():
+def test_production_entrypoint_resolves_to_fastapi_app():
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    entrypoint = pyproject["tool"]["vercel"]["entrypoint"]
-    assert entrypoint == "backend.app.main:app"
-    module_path, attr_name = entrypoint.split(":", 1)
-    target = getattr(importlib.import_module(module_path), attr_name)
-    assert isinstance(target, FastAPI)
-    route_paths = set(target.openapi()["paths"])
+    assert pyproject["project"]["requires-python"] == ">=3.12,<3.13"
+    assert "tool.vercel" not in pyproject
+    from backend.app.main import app
+
+    assert isinstance(app, FastAPI)
+    route_paths = set(app.openapi()["paths"])
     assert {"/health/live", "/health/ready", "/api/eval/token"}.issubset(route_paths)
 
 
-def test_vercelignore_excludes_non_runtime_files_and_keeps_entrypoint_files():
-    entries = {
-        line.strip()
-        for line in (REPO_ROOT / ".vercelignore").read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    }
-    for excluded in (
-        ".env",
-        ".env.*",
-        ".venv/",
-        "data/",
-        "docs/",
-        "backend/tests/",
-        "backend/scripts/",
-        "backend/migrations/",
-        "backend/alembic.ini",
-        "backend/requirements.txt",
-    ):
-        assert excluded in entries
-    for kept in ("pyproject.toml", "uv.lock", ".python-version", "backend/", "backend/app/"):
-        assert kept not in entries
+def test_dockerfile_uses_single_uvicorn_worker_and_builds_frontend():
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "npm ci" in dockerfile
+    assert "npm run build" in dockerfile
+    assert "uv sync --frozen --no-dev --no-install-project" in dockerfile
+    assert "--workers 1" in dockerfile
+    assert "exec /opt/venv/bin/uvicorn backend.app.main:app" in dockerfile
+    assert "frontend/dist" in dockerfile
+
+
+def test_dockerignore_excludes_secrets_and_local_artifacts():
+    ignored = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    for entry in (".env", ".env.*", ".git", ".venv", "node_modules", "frontend/dist"):
+        assert entry in ignored
+    assert "!frontend/dist" not in ignored
+
+
+def test_frontend_routes_do_not_intercept_backend_paths(tmp_path, monkeypatch):
+    from backend.app import main
+
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<main>frontend-shell</main>", encoding="utf-8")
+    (dist / "assets" / "app.js").write_text("window.ready = true", encoding="utf-8")
+    monkeypatch.setattr(main, "FRONTEND_DIST", dist)
+
+    with TestClient(main.app) as client:
+        page = client.get("/")
+        asset = client.get("/assets/app.js")
+        client_route = client.get("/conversation/abc")
+        assert page.status_code == 200 and "frontend-shell" in page.text
+        assert asset.status_code == 200 and asset.text == "window.ready = true"
+        assert client_route.status_code == 200 and "frontend-shell" in client_route.text
+        assert client.get("/health/live").json() == {"status": "live"}
+        assert client.get("/docs").status_code == 200
+        assert client.get("/openapi.json").json()["info"]["title"] == "Twiggy Genie API"
+        assert client.get("/missing.js").status_code == 404
+        assert client.get("/api/no-such-route").text != page.text
+        assert client.get("/api/genie/session").status_code == 401
+        assert client.get("/health/no-such-route").text != page.text
+        assert client.get("/mcp").status_code == 401
+        assert client.get("/mcp/smoke").status_code == 401
 
 
 def test_settings_defaults_allow_local_development():
