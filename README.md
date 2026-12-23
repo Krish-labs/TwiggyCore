@@ -2,10 +2,11 @@
 
 Food-delivery commerce backend (Python 3.12, FastAPI, SQLAlchemy, Alembic, PostgreSQL),
 a remote MCP server (Streamable HTTP) exposing it as tools, and "Genie", a web chat agent
-that uses those same MCP tools. Stage 6 Phases 0–4 are implemented: secure BFF sessions,
+that uses those same MCP tools. Stage 6 Phases 0–5 are implemented locally: secure BFF sessions,
 the LangGraph agent, encrypted durable order approval, and persisted SSE streaming.
 `place_order` is excluded from all model tool lists and can be called only by the trusted
-approval service after authenticated user actions. The React frontend is not implemented.
+approval service after authenticated user actions. The frontend calls only the Genie BFF;
+it never receives a Twiggy bearer token. Public live-link behavior is not verified.
 
 ## Stack (defaults)
 
@@ -314,14 +315,41 @@ Not yet verified: live Vercel `/mcp` behavior and MCP Inspector browser-UI sessi
 (Inspector CLI 2.20.0 was verified locally as described above). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
 [`docs/DECISIONS.md`](docs/DECISIONS.md), and [`docs/POSTGRES_TESTING.md`](docs/POSTGRES_TESTING.md).
 
-## Stage 6 status — Genie architecture, evaluation, BFF, agent, streaming, and approval (Phase 0–4)
+## Stage 6 status — Genie architecture, evaluation, BFF, agent, streaming, approval, and frontend (Phase 0–5)
 
 Phase 0 records the architecture and exact-eight-tool decision; Phase 1 preserves the
 direct MCP baseline; Phase 2 provides secure sessions and persistence; Phase 3 adds the
 bounded LangGraph agent, official MCP client adapter, provider-independent model interface,
 and deterministic conversational evaluation. Phase 4 adds durable user approval and
-high-value acknowledgement, MCP-only placement, idempotent turns, and SSE replay. The
-frontend and deployment remain future phases.
+high-value acknowledgement, MCP-only placement, idempotent turns, and SSE replay. Phase 5
+adds a responsive React/Vite client and deterministic frontend tests. Phase 6 evaluation
+and Phase 7 deployment remain out of scope.
+
+### Phase 5 frontend
+
+```bash
+cd frontend
+npm ci
+npm test
+npm run typecheck
+npm run build
+npm run dev
+```
+
+Vite proxies `/api` to `http://127.0.0.1:8000` by default. Set the non-secret
+`GENIE_API_PROXY_TARGET` environment variable to change the local proxy. For a separate
+API origin, set public `VITE_API_BASE_URL`; the BFF must explicitly allow that exact
+Origin, and the cookie attributes must support the selected same-site topology.
+Same-origin hosting is recommended: serve `frontend/dist` and proxy `/api/*` to the
+long-lived FastAPI application. Keep SSE traffic on the same backend process because
+Phase 4 workers are in-process. No deployment configuration or public URL is included.
+
+The app supports demo/register/login/session restore/logout, conversation history,
+restaurant/menu cards from sanitized persisted tool results, confirmed cart snapshots,
+POST-based SSE streaming/replay with the same idempotency key, order preview, explicit
+approval, and separate high-value acknowledgement. Tracking and cancellation go through
+the existing agent; there is no frontend-side commerce API. See the [Round 2 requirement
+matrix](docs/ROUND2_REQUIREMENTS.md) and [walkthrough](docs/ROUND2_WALKTHROUGH.md).
 
 ### Genie BFF sessions and persistence (Phase 2)
 

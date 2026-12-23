@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
+
 from fastapi import Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
@@ -100,5 +102,35 @@ def require_genie_csrf_session(
     session: GenieSession = Depends(get_genie_session),
 ) -> GenieSession:
     validate_origin(request)
+    validate_csrf(request, session)
+    return session
+
+
+def require_genie_csrf_read_session(
+    request: Request,
+    session: GenieSession = Depends(get_genie_session),
+) -> GenieSession:
+    """Authenticate a protected read while accounting for browser GET headers.
+
+    Browsers omit Origin on same-origin GET/HEAD requests. Use an allowed Referer
+    origin when present, or same-origin Fetch Metadata when a strict referrer policy
+    removed it. The session CSRF token remains required in either case.
+    """
+    origin = request.headers.get("origin")
+    if origin:
+        validate_origin(request)
+    else:
+        referer = request.headers.get("referer")
+        allowed = {_normalized_origin(item) for item in settings.genie_allowed_origin_list}
+        referer_origin = None
+        if referer:
+            parsed = urlsplit(referer)
+            if parsed.scheme in {"http", "https"} and parsed.netloc and not parsed.username:
+                referer_origin = f"{parsed.scheme}://{parsed.netloc}"
+        if referer_origin is not None:
+            if _normalized_origin(referer_origin) not in allowed:
+                raise HTTPException(403, "Origin not allowed")
+        elif request.headers.get("sec-fetch-site", "").casefold() != "same-origin":
+            raise HTTPException(403, "Origin not allowed")
     validate_csrf(request, session)
     return session

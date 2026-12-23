@@ -168,11 +168,13 @@ Stage 6 is consistently numbered as Phases 0–7. Stages 1–5 above remain unch
 
 ### Phase 5: React + Vite frontend
 
-- [ ] Build Welcome/onboarding, Genie chat, tool activity, restaurant results, menu view, live cart panel, preview/approval, order tracking, error/empty states
-- [ ] Responsive desktop/mobile layout; accessible controls; no token in localStorage; no invented prices/discounts/fees
-- [ ] Show genuine tool activity and clarify call-driven tracking progression
+- [x] Build demo/register/login onboarding, conversation history, Genie chat, tool activity, backend-grounded restaurant/menu cards, confirmed cart panel, preview/approval, tracking prompt, and error/empty/unknown-outcome states
+- [x] Responsive desktop/mobile layout, accessible form controls/focus/status announcements, reduced-motion support, no bearer token storage, and no invented prices or restaurant data
+- [x] Parse POST SSE correctly, deduplicate IDs, and reconnect with the same idempotency key and `Last-Event-ID`
+- [x] Add frontend API/SSE/approval tests, strict TypeScript settings, production build, Round 2 requirement matrix, and 20-minute walkthrough guide
+- [x] Add only sanitized BFF event payloads needed for structured restaurant/menu/cart rendering; keep all eight Stage 5 MCP contracts unchanged
 
-**Done when:** a conversation orders food end to end with preview and explicit "yes"; vague approval does not place an order.
+**Status:** frontend is locally implemented and its onboarding layout was checked in a browser; frontend tests, TypeScript, and production build pass. Full BFF/model browser flow and public live-link verification remain open. Above ₹2,000, the UI requires separate explicit approval and acknowledgement. Phase 4 continues to enforce all order rules server-side.
 
 ### Phase 6: Genie end-to-end evaluation and hardening
 

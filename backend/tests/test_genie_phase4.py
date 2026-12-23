@@ -464,6 +464,131 @@ def test_sse_stream_persists_deltas_and_idempotent_retry_does_not_rerun(
     assert calls == ["model"]
 
 
+def test_sse_catalog_and_cart_events_include_only_sanitized_backend_results(
+    client, session, monkeypatch
+):
+    from backend.app.services import genie_agent
+    from backend.tests.test_genie_agent import tool_defs
+
+    monkeypatch.setattr(
+        settings, "genie_token_encryption_key", base64.b64encode(b"f" * 32).decode()
+    )
+    monkeypatch.setattr(settings, "genie_cookie_secure", False)
+    monkeypatch.setattr(settings, "genie_allowed_origins", "http://testserver")
+
+    class CatalogGateway:
+        tools = tool_defs()
+
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def call_tool(self, name, arguments):
+            assert arguments == (
+                {"cuisine": "south"}
+                if name == "search_restaurants"
+                else {"dish_id": "D1", "quantity": 2}
+            )
+            if name == "search_restaurants":
+                data = {
+                    "city": "Pune",
+                    "count": 1,
+                    "address": "private address sentinel",
+                    "confirmation_id": "raw-confirmation-sentinel",
+                    "results": [
+                        {
+                            "id": "R1",
+                            "name": "Cafe",
+                            "cuisine": "South Indian",
+                            "rating": 4.6,
+                            "distance_km": 1.2,
+                            "eta_minutes": 25,
+                            "accepting_orders": True,
+                        }
+                    ],
+                }
+            else:
+                data = {
+                    "cart_id": "C1",
+                    "restaurant": {"id": "R1", "name": "Cafe"},
+                    "items": [
+                        {
+                            "dish_id": "D1",
+                            "name": "Masala dosa",
+                            "quantity": 2,
+                            "unit_price_paise": 15000,
+                            "line_total_paise": 30000,
+                        }
+                    ],
+                    "item_count": 2,
+                    "total_paise": 30000,
+                }
+            return ToolCallOutcome(tool=name, ok=True, is_error=False, structured_content=data)
+
+    monkeypatch.setattr(
+        genie_agent,
+        "get_model_provider",
+        lambda: ScriptedModel(
+            [
+                ModelTurn(
+                    tool_calls=[
+                        AgentToolCall(
+                            id="search", name="search_restaurants", arguments={"cuisine": "south"}
+                        )
+                    ]
+                ),
+                ModelTurn(
+                    tool_calls=[
+                        AgentToolCall(
+                            id="cart",
+                            name="add_to_cart",
+                            arguments={"dish_id": "D1", "quantity": 2},
+                        )
+                    ]
+                ),
+                ModelTurn(content="I found a place and added the dish you asked for."),
+            ]
+        ),
+    )
+    monkeypatch.setattr(genie_agent, "McpToolGateway", CatalogGateway)
+    demo = client.post(
+        "/api/genie/session/demo",
+        json={"diet": "veg", "allergens": [], "city": "Pune", "budget": 500},
+        headers={"Origin": "http://testserver", "X-Genie-Request": "1"},
+    )
+    cookie = demo.cookies.get("twiggy_genie_session")
+    csrf = demo.json()["csrf_token"]
+    conversation = client.post(
+        "/api/genie/conversations",
+        json={},
+        headers={"Origin": "http://testserver", "X-Genie-CSRF": csrf},
+        cookies={"twiggy_genie_session": cookie},
+    ).json()["id"]
+    response = client.post(
+        f"/api/genie/conversations/{conversation}/messages/stream",
+        json={"content": "Find a South Indian place and add two dosas"},
+        headers={
+            "Origin": "http://testserver",
+            "X-Genie-CSRF": csrf,
+            "Idempotency-Key": "catalog-cart-results",
+        },
+        cookies={"twiggy_genie_session": cookie},
+    )
+    assert response.status_code == 200
+    assert '"tool":"search_restaurants"' in response.text
+    assert '"name":"Cafe"' in response.text
+    assert '"tool":"add_to_cart"' in response.text
+    assert '"name":"Masala dosa"' in response.text
+    assert "cart_updated" in response.text
+    assert "private address sentinel" not in response.text
+    assert "raw-confirmation-sentinel" not in response.text
+
+
 def test_browser_approval_requires_csrf_and_separate_high_value_ack(client, session, monkeypatch):
     from backend.app.services import genie_approvals
 
@@ -514,6 +639,18 @@ def test_browser_approval_requires_csrf_and_separate_high_value_ack(client, sess
     )
     assert safe_pending.status_code == 200
     assert safe_pending.json()["status"] == "PENDING_APPROVAL"
+    same_origin_get = client.get(
+        path,
+        headers={"Referer": "http://testserver/app", "X-Genie-CSRF": csrf},
+        cookies={"twiggy_genie_session": cookie},
+    )
+    assert same_origin_get.status_code == 200
+    foreign_referer_get = client.get(
+        path,
+        headers={"Referer": "https://attacker.example/app", "X-Genie-CSRF": csrf},
+        cookies={"twiggy_genie_session": cookie},
+    )
+    assert foreign_referer_get.status_code == 403
     denied = client.post(
         f"{path}/approve",
         headers={"Origin": "http://testserver"},

@@ -25,3 +25,8 @@ venv/
 evals/results/*
 !evals/results/.gitkeep
 !evals/results/README.md
+
+# Frontend build artifacts
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/

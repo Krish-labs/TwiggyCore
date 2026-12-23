@@ -609,3 +609,29 @@
   queue was added. A process restart leaves a turn pending until stale recovery at ten
   minutes, which marks uncertain mutations unknown and requires manual reconciliation.
   A browser frontend, live-provider evaluation, and deployment remain later phases.
+
+## Stage 6 Phase 5
+
+- **BFF event payloads for real cards and cart contents.** Phase 4 `tool_call_completed`
+  events exposed tool identity and outcome only, while `cart_updated` exposed count and
+  total only. That was insufficient for the approved frontend requirement to show backend
+  restaurant/menu results and cart lines. The BFF now includes already-sanitized structured
+  results for `search_restaurants` and `get_menu`, and the sanitized result under `cart` for
+  successful `add_to_cart` and `view_cart`. This keeps browser commerce traffic on the
+  Genie BFF and does not change the eight-tool MCP contract. Alternative: render the
+  assistant prose as if it were structured cart state; rejected because it could not
+  reliably show confirmed line items.
+- **Frontend dependencies.** React, React DOM, Vite, TypeScript, Vitest, React Testing
+  Library, jsdom, and `lucide-react` are used for the requested UI, strict build, tests, and
+  consistent icons. No routing or global state framework was added; the app has one
+  conversation workspace and small local state. `lucide-react` supplies tree-shakeable
+  icons without introducing a large component system.
+- **Hosting topology.** Same-origin static hosting with `/api/*` reverse-proxied to a
+  long-lived FastAPI process is recommended. It preserves the existing cookie/Origin model
+  and supports POST SSE. The Phase 4 in-process worker still cannot resume a turn after
+  process restart; deployment must not claim durable worker recovery.
+- **Protected pending-order GET.** Browser same-origin GET requests do not normally carry
+  an `Origin` header. The pending-order read still requires the authenticated Genie session
+  and CSRF token; it checks Origin when present, otherwise an allowed Referer origin or
+  `Sec-Fetch-Site: same-origin`. Mutating approval routes retain the existing required
+  Origin + CSRF dependency.

@@ -18,6 +18,7 @@ from backend.app.api.genie_security import (
     get_genie_session,
     get_raw_session_id,
     require_browser_request_header,
+    require_genie_csrf_read_session,
     require_genie_csrf_session,
     set_session_cookie,
     validate_csrf,
@@ -414,7 +415,7 @@ def _record_pending_order_error(db: Session, user_id: uuid.UUID, pending_order_i
 )
 def get_genie_pending_order(
     pending_order_id: uuid.UUID,
-    session: GenieSession = Depends(require_genie_csrf_session),
+    session: GenieSession = Depends(require_genie_csrf_read_session),
     db: Session = Depends(get_db),
 ):
     try:

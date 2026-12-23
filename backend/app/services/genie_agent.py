@@ -303,9 +303,15 @@ async def run_genie_turn(
                                 "tool": call.name,
                                 "ok": bool(outcome.ok),
                                 "code": outcome.error_code,
+                                **(
+                                    {"result": safe_result}
+                                    if call.name in {"search_restaurants", "get_menu"}
+                                    and isinstance(safe_result, dict)
+                                    else {}
+                                ),
                             },
                         )
-                        if call.name == "add_to_cart" and outcome.ok:
+                        if call.name in {"add_to_cart", "view_cart"} and outcome.ok:
                             event_callback(
                                 "cart_updated",
                                 {
@@ -313,6 +319,10 @@ async def run_genie_turn(
                                     "cart_id": safe_result.get("cart_id"),
                                     "item_count": safe_result.get("item_count"),
                                     "total_paise": safe_result.get("total_paise"),
+                                    # This is the already-sanitized MCP result. It lets the
+                                    # browser render confirmed line items without exposing a
+                                    # bearer token or introducing a second cart API path.
+                                    "cart": safe_result,
                                 },
                             )
                     return outcome

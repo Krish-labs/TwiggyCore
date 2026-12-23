@@ -112,7 +112,9 @@ flowchart LR
     P --> DB
 ```
 
-- **Frontend:** React + Vite + TypeScript (static build; future Phase 5).
+- **Frontend:** `frontend/` is a React + Vite + strict TypeScript static app. It calls only
+  the Genie BFF, uses same-origin relative `/api` by default, and contains no Twiggy bearer
+  credentials. Vite proxies `/api` to local FastAPI during development.
 - **Backend/BFF:** existing FastAPI application; browser holds only an opaque HttpOnly
   Secure SameSite session cookie; Twiggy bearer token, model API key, and raw confirmation
   IDs remain server-side; CSRF/Origin checks are required for state-changing routes.
@@ -166,8 +168,10 @@ flowchart LR
   local MCP transport. It checks policy/tool flow, persistence, cart constraints, injection
   resistance, and unauthorized placement. It does not measure live LLM quality; no paid
   calls occur by default.
-- **Deferred:** React/Vite frontend, deployment, live-provider conversational evaluation,
-  and human MCP Inspector browser evidence.
+- **Deferred:** deployment, live-provider conversational evaluation, and human MCP
+  Inspector browser evidence. The frontend has been built and its onboarding layout was
+  inspected in a local browser; a full browser flow against a configured live BFF/model
+  has not been exercised.
 - **Accepted limitations (exact eight tools retained):** no MCP cart item removal or
   quantity reduction, no cart-clearing/restaurant switch while active, no MCP latest-order
   discovery in a fresh conversation, and no profile edits after onboarding.
@@ -260,3 +264,35 @@ flowchart LR
   lifecycle and cancellation rules. Stage 5 adds no migration; Stage 6 Phase 2 raises the
   migration head to `0005` (`genie_sessions`, `genie_conversations`, `genie_messages`,
   `genie_conversation_events`).
+
+### Phase 5 browser client
+
+- **Session and CSRF:** the browser sends `credentials: "include"`; the Genie session
+  remains an HttpOnly cookie. The returned CSRF value is held in app memory and sent as
+  `X-Genie-CSRF` only for state-changing BFF requests. Demo/register/login use the existing
+  `X-Genie-Request: 1` bootstrap header. The UI never receives a Twiggy bearer token.
+  Pending-order GET requires CSRF and validates Origin when supplied; for same-origin GETs
+  without Origin it validates an allowed Referer or same-origin Fetch Metadata, as browsers
+  normally omit Origin on same-origin GET requests.
+- **Streaming:** the client POSTs to the existing `/messages/stream` route with the same
+  `Idempotency-Key` for reconnects, plus `Last-Event-ID` after a disconnect. Its SSE parser
+  handles chunk boundaries, CRLF, multiple `data` lines, comments, final events, and
+  malformed JSON. Event IDs are deduplicated. It never resubmits with a new key when
+  reconnecting. There is no Stop button because the BFF has no cancellation endpoint.
+- **Grounded cards and cart:** Phase 5 adds sanitized `result` payloads to existing
+  `tool_call_completed` events for `search_restaurants` and `get_menu`, and the sanitized
+  tool result as the `cart` property of `cart_updated` for `add_to_cart` and `view_cart`.
+  These are persisted BFF events; Stage 5 MCP tools and schemas are unchanged. The browser
+  renders values only when supplied by these responses and does not calculate authoritative
+  totals.
+- **Approval:** preview IDs are opaque pending-order IDs from the BFF. One action is shown
+  for orders at or below ₹2,000. Above ₹2,000, server state advances from approval to a
+  separately activated acknowledgement; the UI never combines them. Unknown outcomes have
+  no retry control. Rejecting a preview does not imply the underlying Stage 4 confirmation
+  has been revoked.
+- **Hosting:** deploy the static build and FastAPI behind one origin where practical, with
+  `/api/*` proxied to the long-lived BFF. Configure exact production
+  `GENIE_ALLOWED_ORIGINS` and secure cookies server-side. A proxy must support long-lived
+  POST SSE responses and avoid buffering. Because workers are in-process, do not distribute
+  one turn across stateless backend workers without sticky routing; a process restart still
+  does not resume work. No hosting provider or public URL has been verified.
