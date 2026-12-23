@@ -660,3 +660,32 @@
   PostgreSQL service, public domain and LLM are not selected or provisioned. The application
   uses its explicit `unconfigured` LLM default until a provider/model/key are authorized.
   No hosted database, migration, seeding, paid resource or model call was used.
+
+# Render trusted proxy identity
+
+- **Correction:** `TRUSTED_PROXY_PROVIDER=render` is an explicit opt-in for public Render
+  web-service ingress. The rate limiter accepts a visitor identity only when the immediate
+  socket peer exactly matches an IP in `TRUSTED_PROXY_PEER_IPS`, exactly one non-empty
+  `CF-Ray` is present, and exactly one `CF-Connecting-IP` value parses as a single IP.
+  `X-Forwarded-For` is ignored. Any failure falls back to the socket peer.
+- **Why:** Render's current PocketBase guidance recommends `CF-Connecting-IP` for public
+  requests and explains that public Cloudflare ingress rejects caller-supplied values for
+  that header. Its private-network requests bypass Cloudflare, however, and can fabricate
+  both Cloudflare headers. See [Render's proxy guidance](https://render.com/articles/host-pocketbase-on-render)
+  and [private network docs](https://render.com/docs/private-network). A marker alone is not authentication. Requiring an explicit
+  socket-peer allowlist prevents arbitrary public or private clients from asserting the
+  rate-limit identity.
+- **Alternatives:** selecting the rightmost XFF entry was rejected because the chain can
+  contain caller-controlled hops and Render recommends the Cloudflare client-IP header.
+  Trusting every private peer with `CF-Ray` was also rejected because internal services
+  can spoof the marker. `none` and the existing Vercel extraction are preserved.
+- **Operational status:** no stable inbound proxy peer IP list was found in the reviewed
+  official Render docs. Repeatedly observing the same socket peer is not a durability
+  guarantee. Keep `TRUSTED_PROXY_PROVIDER=none` for Render until Render confirms a durable
+  peer boundary or another exclusive ingress control can be established. This keeps the
+  identity deterministic but may combine public callers behind a proxy into a shared rate
+  limit bucket. Do not widen the allowlist to a private subnet. The staging observation
+  procedure is in `docs/RENDER_STAGING_RUNBOOK.md`.
+- **Limit:** deterministic tests verify application behavior only. The real Render socket
+  peer and headers have not been observed, and public ingress behavior has not been tested
+  against a deployed Render service.

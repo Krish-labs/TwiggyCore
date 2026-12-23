@@ -19,12 +19,15 @@ _VALID_GENIE_KEY = base64.b64encode(b"k" * 32).decode("ascii")
 _VALID_GENIE_ORIGIN = "https://app.example.invalid"
 
 
-def _make_request(peer: str | None = "127.0.0.1", headers: dict[str, str] | None = None) -> Request:
+def _make_request(
+    peer: str | None = "127.0.0.1",
+    headers: dict[str, str] | list[tuple[str, str]] | None = None,
+) -> Request:
+    header_items = headers.items() if isinstance(headers, dict) else headers or []
     scope: dict[str, object] = {
         "type": "http",
         "headers": [
-            (key.lower().encode("latin-1"), value.encode("latin-1"))
-            for key, value in (headers or {}).items()
+            (key.lower().encode("latin-1"), value.encode("latin-1")) for key, value in header_items
         ],
     }
     if peer is not None:
@@ -103,6 +106,22 @@ def test_settings_defaults_allow_local_development():
 def test_settings_rejects_unknown_trusted_proxy_provider():
     with pytest.raises(ValidationError):
         Settings(_env_file=None, trusted_proxy_provider="cloudflare")
+
+
+def test_settings_accepts_render_trusted_proxy_provider():
+    cfg = Settings(
+        _env_file=None,
+        trusted_proxy_provider="render",
+        trusted_proxy_peer_ips="10.0.0.5, 10.0.0.6",
+    )
+    assert cfg.trusted_proxy_provider == "render"
+    assert cfg.trusted_proxy_peer_ip_list == ["10.0.0.5", "10.0.0.6"]
+
+
+@pytest.mark.parametrize("peers", ["", "10.0.0.0/24", "10.0.0.5,10.0.0.5", "bad-ip"])
+def test_settings_rejects_unverified_render_proxy_peers(peers):
+    with pytest.raises(ValidationError, match="TRUSTED_PROXY_PEER_IPS"):
+        Settings(_env_file=None, trusted_proxy_provider="render", trusted_proxy_peer_ips=peers)
 
 
 @pytest.mark.parametrize(
@@ -288,6 +307,91 @@ def test_client_key_vercel_mode_uses_trusted_headers_and_fails_closed(monkeypatc
         routes._client_key(_make_request(peer="10.0.0.1", headers={"X-Vercel-Forwarded-For": ""}))
         == "10.0.0.1"
     )
+
+
+def test_client_key_render_mode_requires_configured_peer_and_public_ingress_headers(monkeypatch):
+    monkeypatch.setattr(settings, "trusted_proxy_provider", "render")
+    monkeypatch.setattr(settings, "trusted_proxy_peer_ips", "10.0.0.5")
+
+    # Exact trusted peer, Cloudflare marker, and its single client-IP header are all required.
+    headers = [
+        ("CF-Ray", "a1b2c3d4e5f6-SIN"),
+        ("CF-Connecting-IP", "203.0.113.20"),
+        ("X-Forwarded-For", "198.51.100.10, 203.0.113.99"),
+    ]
+    assert routes._client_key(_make_request(peer="10.0.0.5", headers=headers)) == "203.0.113.20"
+
+    # Caller-controlled XFF, including multiple hops, never chooses identity.
+    xff_only = [
+        ("CF-Ray", "a1b2c3d4e5f6-SIN"),
+        ("X-Forwarded-For", "203.0.113.1, 203.0.113.2, 203.0.113.3"),
+    ]
+    assert routes._client_key(_make_request(peer="10.0.0.5", headers=xff_only)) == "10.0.0.5"
+
+    # A direct public client cannot claim ingress by supplying both Cloudflare headers.
+    assert routes._client_key(_make_request(peer="8.8.8.8", headers=headers)) == "8.8.8.8"
+
+
+@pytest.mark.parametrize(
+    "header_items",
+    [
+        [("CF-Ray", "a1b2c3d4e5f6-SIN")],
+        [("CF-Ray", "a1b2c3d4e5f6-SIN"), ("CF-Connecting-IP", "not-an-ip")],
+        [("CF-Ray", "a1b2c3d4e5f6-SIN"), ("CF-Connecting-IP", "203.0.113.1, 203.0.113.2")],
+        [("CF-Ray", "a1b2c3d4e5f6-SIN"), ("CF-Connecting-IP", " 203.0.113.1")],
+        [
+            ("CF-Ray", "a1b2c3d4e5f6-SIN"),
+            ("CF-Connecting-IP", "203.0.113.1"),
+            ("CF-Connecting-IP", "203.0.113.2"),
+        ],
+        [("CF-Connecting-IP", "203.0.113.1")],
+        [("CF-Ray", " "), ("CF-Connecting-IP", "203.0.113.1")],
+        [("CF-Ray", "ray-one, ray-two"), ("CF-Connecting-IP", "203.0.113.1")],
+        [
+            ("CF-Ray", "a1b2c3d4e5f6-SIN"),
+            ("CF-Ray", "b1b2c3d4e5f6-SIN"),
+            ("CF-Connecting-IP", "203.0.113.1"),
+        ],
+    ],
+)
+def test_client_key_render_mode_rejects_missing_or_invalid_ingress_headers(
+    monkeypatch, header_items
+):
+    monkeypatch.setattr(settings, "trusted_proxy_provider", "render")
+    monkeypatch.setattr(settings, "trusted_proxy_peer_ips", "10.0.0.5")
+    assert routes._client_key(_make_request(peer="10.0.0.5", headers=header_items)) == "10.0.0.5"
+
+
+def test_client_key_render_mode_does_not_trust_private_network_peer(monkeypatch):
+    monkeypatch.setattr(settings, "trusted_proxy_provider", "render")
+    monkeypatch.setattr(settings, "trusted_proxy_peer_ips", "10.0.0.5")
+    # Render private-network callers bypass Cloudflare and may fabricate both headers.
+    headers = [
+        ("CF-Ray", "a1b2c3d4e5f6-SIN"),
+        ("CF-Connecting-IP", "203.0.113.22"),
+    ]
+    assert routes._client_key(_make_request(peer="10.0.0.9", headers=headers)) == "10.0.0.9"
+
+
+def test_client_key_render_mode_uses_independent_cf_connecting_identities(monkeypatch):
+    monkeypatch.setattr(settings, "trusted_proxy_provider", "render")
+    monkeypatch.setattr(settings, "trusted_proxy_peer_ips", "10.0.0.5")
+    common = [("CF-Ray", "a1b2c3d4e5f6-SIN")]
+    first = routes._client_key(
+        _make_request(
+            peer="10.0.0.5",
+            headers=common + [("CF-Connecting-IP", "203.0.113.21")],
+        )
+    )
+    second = routes._client_key(
+        _make_request(
+            peer="10.0.0.5",
+            headers=common + [("CF-Connecting-IP", "203.0.113.22")],
+        )
+    )
+    assert first == "203.0.113.21"
+    assert second == "203.0.113.22"
+    assert first != second
 
 
 @pytest.mark.postgres

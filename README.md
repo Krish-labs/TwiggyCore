@@ -532,8 +532,26 @@ both with the host's required port. Configure exact MCP hosts/origins and the ex
 public `GENIE_ALLOWED_ORIGINS`. The reverse proxy must pass `text/event-stream` without
 buffering and have an idle/read timeout longer than the 15-second SSE heartbeat. Do not
 scale workers or instances: turns are in-process and do not resume automatically after a
-restart. `TRUSTED_PROXY_PROVIDER` supports only `none` and `vercel`; do not trust generic
-forwarded-IP headers. For non-Vercel hosting, verify rate-limit behavior behind its proxy.
+restart. For public Render web-service ingress only, set `TRUSTED_PROXY_PROVIDER=render`
+and `TRUSTED_PROXY_PEER_IPS` to a comma-separated list of exact, independently verified
+socket peer IPs (no CIDRs). A rate-limit identity is taken from a single valid
+`CF-Connecting-IP` only when the immediate socket peer matches that allowlist and exactly
+one non-empty `CF-Ray` is present. `X-Forwarded-For` is ignored, regardless of hop count.
+Missing, duplicated or malformed headers and unlisted peers fall back to the socket peer.
+Render private-network requests bypass Cloudflare, so neither `CF-Ray` nor
+`CF-Connecting-IP` alone proves public ingress; arbitrary internal services must not be
+added to the peer allowlist. Render does not publish stable ingress peer IPs in the
+reviewed docs, so this configuration cannot be completed or verified until the operator
+has independently established the deployment's actual ingress peer addresses. Keep
+`none` for direct/local deployments and `vercel` for Vercel Edge; never trust generic
+forwarded headers from an unconfigured proxy. Unit tests prove the application logic only,
+not Render's deployed proxy behavior.
+
+No stable inbound Render proxy peer list was found in the reviewed official documentation.
+Keep `TRUSTED_PROXY_PROVIDER=none` until Render confirms a durable peer boundary; do not
+populate a guessed or broad allowlist. The [Render staging runbook](docs/RENDER_STAGING_RUNBOOK.md)
+covers safe observation, deployment configuration, migration/seed steps, SSE checks, and
+a planning-only cost estimate.
 
 ### Production environment checklist
 
@@ -546,6 +564,8 @@ forwarded-IP headers. For non-Vercel hosting, verify rate-limit behavior behind 
 | `GENIE_TOKEN_ENCRYPTION_KEY` | Base64 encoding of exactly 32 random bytes; never reuse a development key |
 | `GENIE_ALLOWED_ORIGINS` | Exact public HTTPS app origin, without path or wildcard |
 | `GENIE_COOKIE_SECURE` | `true`; production validation rejects `false` |
+| `TRUSTED_PROXY_PEER_IPS` | Required for `render`: exact independently verified immediate ingress peer IPs, comma-separated; no CIDRs. Do not include internal application services. |
+| `TRUSTED_PROXY_PROVIDER` | `render` for a public Render Web Service; `vercel` for Vercel Edge; otherwise `none` |
 | `GENIE_MCP_URL` | Internal MCP URL, normally `http://127.0.0.1:8000/mcp` |
 | `MCP_ALLOWED_HOSTS` | Exact internal host and exact public MCP hostname/port; no production wildcard |
 | `MCP_ALLOWED_ORIGINS` | Exact permitted origin(s); no wildcard |

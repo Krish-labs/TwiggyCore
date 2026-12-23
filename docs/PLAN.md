@@ -192,6 +192,8 @@ Stage 6 is consistently numbered as Phases 0–7. Stages 1–5 above remain unch
 - [x] Add guarded SPA route precedence tests for static assets, client routes, existing health/docs routes, and `/mcp` authentication
 - [x] Add a production Alembic target that requires production mode and rejects loopback/test targets; document migration and existing transactional seed commands without executing them
 - [x] Document exact production environment names, single-instance/SSE proxy constraints, current deployment blockers, and no-secret build behavior
+- [x] Add tested Render-specific rate-limit identity using exact configured ingress peer IPs and `CF-Connecting-IP`; ignore XFF and document private-network limits
+- [x] Prepare a Render staging runbook with `none` as the initial proxy mode, safe peer/header observation, migration/seed/SSE steps, and estimated costs; do not provision or deploy
 - [ ] Verify long-lived backend + `/mcp` + SSE + reconnect/cancellation through the selected host reverse proxy; provision and deploy only after separate authorization
 - [ ] Configure exact `MCP_ALLOWED_HOSTS`/`MCP_ALLOWED_ORIGINS`, provider/session secrets server-side, health checks, and safe logs on selected host
 - [ ] Update README: setup, `.env.example`, test logins, feature status table, real eval results, AI usage log

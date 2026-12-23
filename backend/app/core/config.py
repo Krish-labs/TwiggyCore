@@ -98,7 +98,11 @@ class Settings(BaseSettings):
     )
     app_env: str = "development"
     vercel_env: str | None = None
-    trusted_proxy_provider: Literal["none", "vercel"] = "none"
+    trusted_proxy_provider: Literal["none", "vercel", "render"] = "none"
+    # Exact socket peer IPs for verified Render public-ingress proxies. A private
+    # Render network address is not itself sufficient because internal services
+    # bypass Cloudflare and can supply arbitrary forwarded headers.
+    trusted_proxy_peer_ips: str = ""
     database_url: str = _DEFAULT_DATABASE_URL
     test_database_url: str | None = None
     token_secret: str = _DEFAULT_TOKEN_SECRET
@@ -163,6 +167,10 @@ class Settings(BaseSettings):
     @property
     def genie_allowed_origin_list(self) -> list[str]:
         return _parse_csv(self.genie_allowed_origins)
+
+    @property
+    def trusted_proxy_peer_ip_list(self) -> list[str]:
+        return _parse_csv(self.trusted_proxy_peer_ips)
 
     @model_validator(mode="after")
     def validate_genie_agent_settings(self):
@@ -255,6 +263,39 @@ class Settings(BaseSettings):
                     "MCP_ALLOWED_ORIGINS entries must be http(s) scheme://host[:port] origins"
                 )
             _reject_non_loopback_wildcard_port(origin, host_port, "MCP_ALLOWED_ORIGINS")
+        return self
+
+    @model_validator(mode="after")
+    def validate_trusted_proxy_settings(self):
+        if self.trusted_proxy_provider != "render":
+            return self
+        peers = _parse_csv(self.trusted_proxy_peer_ips)
+        if not peers:
+            raise ValueError(
+                "TRUSTED_PROXY_PEER_IPS must contain exact verified Render public-ingress peer IPs"
+            )
+        normalized: set[str] = set()
+        for peer in peers:
+            try:
+                address = ipaddress.ip_address(peer)
+            except ValueError:
+                raise ValueError(
+                    "TRUSTED_PROXY_PEER_IPS entries must be exact IP addresses"
+                ) from None
+            if (
+                not address.is_private
+                or address.is_loopback
+                or address.is_link_local
+                or address.is_multicast
+                or address.is_reserved
+                or address.is_unspecified
+            ):
+                raise ValueError(
+                    "TRUSTED_PROXY_PEER_IPS entries must be non-loopback private IP addresses"
+                )
+            normalized.add(str(address))
+        if len(normalized) != len(peers):
+            raise ValueError("TRUSTED_PROXY_PEER_IPS must not contain duplicate addresses")
         return self
 
     @model_validator(mode="after")

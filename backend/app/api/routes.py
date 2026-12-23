@@ -88,6 +88,41 @@ class Login(BaseModel):
 
 
 def _client_key(request: Request) -> str:
+    peer = request.client.host if request.client else "unknown"
+    if settings.trusted_proxy_provider == "render":
+        # Only a separately configured exact socket peer can establish that this
+        # request arrived through Render's public Cloudflare ingress. Render
+        # private-network traffic bypasses Cloudflare and may spoof these headers.
+        try:
+            peer_ip = ipaddress.ip_address(peer)
+        except ValueError:
+            peer_ip = None
+        trusted_peers = {
+            str(ipaddress.ip_address(value)) for value in settings.trusted_proxy_peer_ip_list
+        }
+        ray_values = request.headers.getlist("cf-ray")
+        ray_valid = (
+            len(ray_values) == 1
+            and bool(ray_values[0])
+            and ray_values[0] == ray_values[0].strip()
+            and "," not in ray_values[0]
+        )
+        if peer_ip is not None and str(peer_ip) in trusted_peers and ray_valid:
+            connecting_ips = request.headers.getlist("cf-connecting-ip")
+            if len(connecting_ips) == 1:
+                raw = connecting_ips[0]
+                # The Cloudflare header is a single address, never a chain. Do
+                # not trim or split it: unexpected forms fail closed to peer.
+                if raw and raw == raw.strip() and "," not in raw:
+                    try:
+                        return str(ipaddress.ip_address(raw))
+                    except ValueError:
+                        pass
+        try:
+            return str(ipaddress.ip_address(peer))
+        except ValueError:
+            return peer
+
     if settings.trusted_proxy_provider == "vercel":
         # Only trust Vercel-managed headers when explicitly deployed behind Vercel Edge.
         # Prefer x-vercel-forwarded-for because it resists upstream proxy overwrites.
@@ -100,7 +135,6 @@ def _client_key(request: Request) -> str:
                 return str(ipaddress.ip_address(candidate))
             except ValueError:
                 pass
-    peer = request.client.host if request.client else "unknown"
     try:
         return str(ipaddress.ip_address(peer))
     except ValueError:

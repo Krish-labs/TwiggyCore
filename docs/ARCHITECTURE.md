@@ -319,10 +319,18 @@ flowchart LR
   `X-Accel-Buffering: no`; the proxy must preserve those semantics, disable buffering, and
   set a read/idle timeout above the 15-second heartbeat. Local route tests cannot verify a
   production proxy. Disconnect/replay and `OUTCOME_UNKNOWN` limitations remain unchanged.
-- **Proxy identity:** `TRUSTED_PROXY_PROVIDER` accepts `none` or `vercel`. Do not trust
-  arbitrary forwarded-IP headers. A non-Vercel reverse proxy will appear as the request
-  peer to the existing rate limiter until a provider-specific trust adapter is approved.
-  The app explicitly sets Secure cookies in production and does not need forwarded scheme
+- **Proxy identity:** `TRUSTED_PROXY_PROVIDER` accepts `none`, `vercel`, or `render`.
+  Render mode is restricted to public Render web-service ingress. It requires the
+  immediate socket peer to match an exact IP in `TRUSTED_PROXY_PEER_IPS`, one non-empty
+  `CF-Ray`, and exactly one syntactically valid `CF-Connecting-IP`. It never selects an
+  `X-Forwarded-For` hop. Invalid/missing/duplicate headers and peers not on the allowlist
+  use the socket peer. Render private-network requests bypass Cloudflare; because such a
+  caller can fabricate both Cloudflare headers, `CF-Ray` alone is not an authenticated
+  boundary and internal peers must not be allowlisted. No stable inbound peer list was
+  found in the reviewed Render docs; keep the provider at `none` until Render confirms a
+  durable peer boundary. Vercel retains its existing
+  `X-Vercel-Forwarded-For`/`X-Real-IP` behavior, and `none` ignores forwarded headers. The
+  app explicitly sets Secure cookies in production and does not need forwarded scheme
   headers to choose cookie security.
 - **Migration:** Alembic now has an explicit `MIGRATION_TARGET=production` gate. It requires
   `APP_ENV=production`, a remote PostgreSQL URL, and rejects `twiggy_genie_test`. It does
