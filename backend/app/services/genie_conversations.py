@@ -152,6 +152,28 @@ def list_messages(
     return list(db.scalars(stmt.order_by(GenieMessage.sequence.asc()).limit(bounded)).all())
 
 
+def list_recent_messages(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    limit: int = 20,
+) -> list[GenieMessage]:
+    """Return the most recent messages for an owned conversation, oldest first."""
+    _get_owned_conversation(db, user_id, conversation_id)
+    bounded = max(1, min(int(limit), 100))
+    rows = list(
+        db.scalars(
+            select(GenieMessage)
+            .where(GenieMessage.conversation_id == conversation_id)
+            .order_by(GenieMessage.sequence.desc())
+            .limit(bounded)
+        ).all()
+    )
+    rows.reverse()
+    return rows
+
+
 def list_events(
     db: Session,
     *,

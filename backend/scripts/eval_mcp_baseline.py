@@ -28,6 +28,7 @@ from backend.app.evaluation.runner import (
     EvaluationModeUnavailable,
     EvaluationSettings,
     get_conversational_adapter_status,
+    run_conversational_genie_evaluation,
     run_evaluation,
 )
 
@@ -58,8 +59,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.mode == "conversational_genie":
-        print(json.dumps(get_conversational_adapter_status(), indent=2))
-        return 2
+        status = get_conversational_adapter_status()
+        if status["status"] != "AVAILABLE_DETERMINISTIC":
+            print(json.dumps(status, indent=2))
+            return 2
     settings = EvaluationSettings(
         data_dir=args.data_dir,
         fixtures_path=args.fixtures,
@@ -71,12 +74,19 @@ def main(argv: list[str] | None = None) -> int:
         write_results=not args.no_write,
     )
     try:
-        run = run_evaluation(settings)
+        if args.mode == "conversational_genie":
+            run = run_conversational_genie_evaluation(settings)
+        else:
+            run = run_evaluation(settings)
     except EvaluationModeUnavailable as exc:
         print(
             json.dumps({"mode": args.mode, "status": "NOT_AVAILABLE", "reason": str(exc)}, indent=2)
         )
         return 2
+    if args.mode == "conversational_genie":
+        summary = run["summary"]
+        print(json.dumps(summary | {"artifacts": run.get("artifacts")}, indent=2))
+        return 0 if summary["overall_passed"] else 1
     metrics = run.summary["metrics"]
     print(
         json.dumps(

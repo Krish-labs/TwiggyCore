@@ -36,6 +36,29 @@ class GenieConversationCreate(BaseModel):
         return cleaned or None
 
 
+class GenieTurnRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("content")
+    @classmethod
+    def validate_content(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("message content must be non-empty")
+        return cleaned
+
+
+class GenieTurnResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: str
+    message: str
+    status: Literal["completed", "approval_required", "error"]
+    error_code: str | None = None
+
+
 class GenieConversationResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", from_attributes=True)
 

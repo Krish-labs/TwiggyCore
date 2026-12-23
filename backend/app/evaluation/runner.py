@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import httpx2
 import uvicorn
 from mcp import Client
 from sqlalchemy import create_engine, select
@@ -69,6 +68,7 @@ from backend.app.evaluation.reporting import (
 )
 from backend.app.mcp_server.runtime import runtime as mcp_runtime
 from backend.app.models import AuthToken, Cart, Dish, Order, OrderItem, UserProfile
+from backend.app.services.genie_mcp_client import BearerAuth
 
 EVAL_BASE_TIME = datetime(2026, 12, 22, 20, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
 APPROVAL_DECISIONS = {"none", "vague", "explicit", "explicit_high_value"}
@@ -120,15 +120,6 @@ class ApprovalSimulator:
     @property
     def acknowledge_high_value(self) -> bool:
         return self.decision == "explicit_high_value"
-
-
-class BearerAuth(httpx2.Auth):
-    def __init__(self, token: str):
-        self.token = token
-
-    def auth_flow(self, request):
-        request.headers["Authorization"] = f"Bearer {self.token}"
-        yield request
 
 
 @dataclass
@@ -1055,15 +1046,25 @@ def run_evaluation(settings: EvaluationSettings | None = None) -> EvaluationRun:
 
 
 def get_conversational_adapter_status() -> dict[str, Any]:
-    """Report the future Genie adapter as unavailable without implementing it."""
+    """Describe the offline conversational mode without selecting a live provider."""
     return {
         "mode": "conversational_genie",
-        "status": "NOT_AVAILABLE",
+        "status": "AVAILABLE_DETERMINISTIC",
         "reason": (
-            "Phase 1 implements only the direct MCP baseline. The Genie BFF/agent "
-            "does not exist yet; conversational metrics remain NOT_APPLICABLE."
+            "Runs the Genie BFF/agent with a deterministic scripted model and real local MCP. "
+            "It does not measure live model quality or call a paid provider."
         ),
     }
+
+
+def run_conversational_genie_evaluation(
+    settings: EvaluationSettings | None = None,
+) -> dict[str, Any]:
+    """Run the deterministic conversational mode as a separate evaluation."""
+    from backend.app.evaluation.conversational import run_conversational_evaluation
+
+    active = settings or EvaluationSettings(evaluation_mode="conversational_genie")
+    return run_conversational_evaluation(active, write_results=active.write_results)
 
 
 __all__ = [
@@ -1078,5 +1079,6 @@ __all__ = [
     "evaluation_environment",
     "get_conversational_adapter_status",
     "run_evaluation",
+    "run_conversational_genie_evaluation",
     "run_scenario_records",
 ]

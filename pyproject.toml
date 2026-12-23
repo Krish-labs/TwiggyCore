@@ -12,6 +12,10 @@ dependencies = [
   "pydantic-settings>=2.7,<3",
   "mcp==2.4.0",
   "cryptography>=44,<53",
+  "langgraph==1.3.6",
+  "jsonschema==4.26.0",
+  "httpx2==2.18.1",
+  "httpx>=0.28,<1",
 ]
 
 [dependency-groups]

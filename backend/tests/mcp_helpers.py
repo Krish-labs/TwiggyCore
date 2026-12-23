@@ -5,20 +5,11 @@ import threading
 import time
 from contextlib import contextmanager
 
-import httpx2
 import uvicorn
 
 from backend.app.main import app as fastapi_app
 from backend.app.mcp_server.runtime import runtime
-
-
-class BearerAuth(httpx2.Auth):
-    def __init__(self, token: str):
-        self.token = token
-
-    def auth_flow(self, request):
-        request.headers["Authorization"] = f"Bearer {self.token}"
-        yield request
+from backend.app.services.genie_mcp_client import BearerAuth as BearerAuth
 
 
 @contextmanager

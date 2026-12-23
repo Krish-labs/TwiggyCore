@@ -115,6 +115,22 @@ class Settings(BaseSettings):
     genie_session_idle_timeout_minutes: int = 120
     genie_cookie_secure: bool = True
     genie_allowed_origins: str = _DEFAULT_GENIE_ALLOWED_ORIGINS
+    # Genie agent (Phase 3). Provider defaults to "unconfigured" so no paid
+    # provider is ever selected implicitly. Set GENIE_LLM_PROVIDER explicitly.
+    genie_llm_provider: str = "unconfigured"
+    genie_llm_model: str | None = None
+    genie_llm_api_key: str | None = None
+    genie_llm_base_url: str | None = None
+    genie_llm_timeout_seconds: float = 30.0
+    genie_mcp_url: str | None = None
+    genie_mcp_timeout_seconds: float = 30.0
+    genie_max_tool_calls_per_turn: int = 8
+    genie_max_identical_tool_attempts: int = 2
+    genie_max_consecutive_tool_failures: int = 3
+    genie_max_model_calls_per_turn: int = 4
+    genie_history_message_limit: int = 20
+    genie_history_char_limit: int = 8000
+    genie_max_user_message_chars: int = 4000
 
     @field_validator("genie_token_encryption_key", mode="before")
     @classmethod
@@ -147,6 +163,24 @@ class Settings(BaseSettings):
     @property
     def genie_allowed_origin_list(self) -> list[str]:
         return _parse_csv(self.genie_allowed_origins)
+
+    @model_validator(mode="after")
+    def validate_genie_agent_settings(self):
+        for name in (
+            "genie_llm_timeout_seconds",
+            "genie_mcp_timeout_seconds",
+            "genie_max_tool_calls_per_turn",
+            "genie_max_identical_tool_attempts",
+            "genie_max_consecutive_tool_failures",
+            "genie_max_model_calls_per_turn",
+            "genie_history_message_limit",
+            "genie_history_char_limit",
+            "genie_max_user_message_chars",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                raise ValueError(f"{name.upper()} must be positive")
+        return self
 
     @model_validator(mode="after")
     def validate_genie_settings(self):

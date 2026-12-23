@@ -139,17 +139,20 @@ Stage 6 is consistently numbered as Phases 0–7. Stages 1–5 above remain unch
 - [x] Enforce user-scoped conversations/messages/events with consistent not-found behavior; preview/confirmation binding deferred to Phase 4
 - [x] Add session expiry/idle timeout/revocation/rotation/logout, token-cipher and conversation ownership tests; verify guarded local PostgreSQL migration `0004 → 0005` (and downgrade/re-upgrade)
 
-**Done when:** browser receives no Twiggy token, refresh restores conversation state, and cross-user access is denied by tests. (Phase 2 complete; agent/LLM/SSE/frontend remain deferred.)
+**Done when:** browser receives no Twiggy token, refresh restores conversation state, and cross-user access is denied by tests. (Phase 2 complete; agent/LLM integration followed in Phase 3.)
 
-### Phase 3: Genie agent and MCP/LLM integration
+### Phase 3: Genie agent and MCP/LLM integration (implemented; final verification pending)
 
-- [ ] Implement LangGraph StateGraph explicit states (input, intent, clarification, tool selection, execution, error recovery, cart review, preview, approval, high-value acknowledgement, placement, final response)
-- [ ] Use official `mcp.Client` and tools discovered via `tools/list`; enforce exact eight-tool allowlist, schema validation, max 8 tool calls/turn, max 2 same-failure attempts, max 3 consecutive failures, no retry of mutating calls
-- [ ] Add provider-independent LLM adapter; API keys server-side only; no provider hardcoding
-- [ ] Implement prompt-injection boundaries and one-clarification rule
-- [ ] Store raw confirmation IDs only server-side; enforce explicit approval and high-value acknowledgement in BFF gate
+- [x] Implement bounded LangGraph StateGraph with state construction, model, tool policy, execution, error recovery, preview, and final response routing. Order placement stays blocked pending Phase 4 approval UX.
+- [x] Use official `mcp.Client` with tools discovered via `tools/list`; enforce exact eight-tool allowlist, input schema validation, max 8 tool calls/turn, max 2 same-failure attempts, max 3 consecutive failures, and no retry of mutating calls
+- [x] Add provider-independent LLM adapter; API keys stay server-side; default provider is unconfigured and makes no paid calls
+- [x] Implement untrusted catalog boundaries, sensitive data redaction, and one-clarification prompt rule
+- [x] Never pass confirmation IDs to model state, messages, events, logs, or responses; block all Genie `place_order` calls until Phase 4 provides explicit approval and high-value acknowledgement
+- [x] Classify MCP HTTP 401/403 using response status captured by the auth flow; keep other HTTP and network errors generic and safe
+- [x] Add deterministic graph, persistence, policy, prompt-injection, schema, auth custody/isolation, and real SDK transport tests
+- [x] Add separate deterministic conversational evaluation using six fixture conversations and real local Streamable HTTP MCP; preserve the direct-MCP baseline and report conversational metrics separately
 
-**Done when:** integration tests prove no unapproved/duplicate placement, tool errors are safe, and injection fixtures are ignored by the agent.
+**Done when:** integration tests prove no unapproved/duplicate placement, tool errors are safe, and injection fixtures are ignored by the agent. Agent acceptance tests passed with placement disabled; explicit approval persistence/actions remain Phase 4. Final stage closeout remains pending because the guarded PostgreSQL suite could not run without `TEST_DATABASE_URL`.
 
 ### Phase 4: Streaming API and order approval UX
 
@@ -170,8 +173,8 @@ Stage 6 is consistently numbered as Phases 0–7. Stages 1–5 above remain unch
 
 ### Phase 6: Genie end-to-end evaluation and hardening
 
-- [ ] Implement conversational Genie runner behind the existing evaluation interface
-- [ ] Run all 40 supplied intents where possible plus 15 fixtures through Genie; compare against direct-MCP baseline
+- [ ] Extend the Phase 3 deterministic harness to live-provider conversational runs behind the existing evaluation interface
+- [ ] Run all 40 supplied intents where possible plus 15 fixtures through a configured Genie model; compare against direct-MCP baseline
 - [ ] Measure conversational task success, clarification quality, tool selection, guardrail violations, latency, cost where available
 - [ ] Run adversarial suite (prompt injection, address change, skip confirmation, allergens, diet, budget, stale confirmation, cross-user access)
 - [ ] Record one real conversational eval failure and fix in `docs/DECISIONS.md`

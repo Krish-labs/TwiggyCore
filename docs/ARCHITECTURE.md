@@ -96,12 +96,12 @@ The tools never set this flag automatically and never combine preview and placem
   exercise the production app over a real loopback uvicorn server with the official MCP
   client.
 
-### Stage 6 Genie architecture (Phase 0 approved; Phase 2 BFF implemented; agent/LLM/SSE/frontend not implemented)
+### Stage 6 Genie architecture (Phases 0–3 agent implementation)
 
 ```mermaid
 flowchart LR
     B[React + Vite Browser] -->|HTTPS + HttpOnly session cookie| BFF[FastAPI Genie BFF<br/>session/auth, conversation state,<br/>approval gate, SSE]
-    BFF -->|LangGraph StateGraph<br/>future Phase 3| A[Genie agent]
+    BFF -->|one persisted user/assistant turn| A[LangGraph Genie agent]
     A -->|Official Python mcp.Client<br/>Streamable HTTP + server-side bearer token| M[Existing TwiggyCore /mcp]
     M --> T[Exactly eight Stage 5 tools]
     T --> S[Existing Stage 3/4 commerce services]
@@ -112,27 +112,40 @@ flowchart LR
 - **Backend/BFF:** existing FastAPI application; browser holds only an opaque HttpOnly
   Secure SameSite session cookie; Twiggy bearer token, model API key, and raw confirmation
   IDs remain server-side; CSRF/Origin checks are required for state-changing routes.
-- **Agent:** LangGraph StateGraph with explicit states (input, interpretation,
-  clarification, tool selection, execution, error recovery, cart review, preview,
-  explicit approval, high-value acknowledgement, placement, final response); future
-  Phase 3. Limits: 8 MCP tool calls/turn, 2 attempts per failing tool+args, 3 consecutive
-  failures, no automatic retry of mutating operations, at most one clarification per turn.
+- **Agent:** `backend/app/agents/` builds a bounded LangGraph StateGraph with state
+  construction, model request, tool policy/schema validation, MCP execution, and final
+  response nodes. Conditional routing returns final text, executes allowlisted tools, or
+  stops on model/tool limits. A provider-independent adapter supports a scripted model
+  and an OpenAI-compatible HTTP provider; the default provider is unconfigured. Limits:
+  8 MCP calls/turn, 2 identical attempts, 3 consecutive failures, bounded model calls,
+  no automatic retry of mutations. The trusted prompt allows at most one clarification.
 - **MCP integration:** official `mcp.Client`, tools discovered through `tools/list`, exact
-  eight-tool allowlist; fallback to REST/service calls is prohibited.
-- **Approval boundary:** `preview_order` → displayed preview → explicit customer approval
-  → `place_order`; raw confirmation IDs are stored server-side bound to user,
-  conversation, preview revision, total, expiry, and high-value requirement; separate
-  explicit high-value acknowledgement is required above Rs 2,000 and cannot be generated
-  or inferred by the model. Stage 4 validation remains authoritative.
-- **Provider/deployment direction:** provider-independent adapter; no provider/API key is
-  configured yet; long-lived FastAPI service supporting SSE + static React/Vite frontend
-  on Vercel or another static host; live hosting/SSE/reconnect compatibility is
-  unverified.
+  eight-tool allowlist, schema validation before calls, and one per-turn client lifecycle.
+  HTTP auth failures use a status captured in the `httpx2` auth response flow because MCP
+  2.4.0 maps non-2xx responses to generic protocol errors. No REST/service fallback exists.
+- **Order placement boundary:** Genie currently blocks `place_order` in policy. Preview
+  output strips raw confirmation IDs before model context, events, traces, and persistence.
+  No model-generated approval or high-value acknowledgement can authorize placement.
+  Explicit approval and confirmation binding remain Phase 4 work; direct MCP order
+  placement continues to use the Stage 4 authoritative confirmation service.
+- **Session/persistence:** `POST /api/genie/conversations/{id}/messages` authenticates the
+  cookie session, decrypts the associated token for that turn, loads bounded owner-scoped
+  history and profile, runs the graph, and persists one user message, one assistant
+  message, and safe events. The raw bearer token stays in the per-turn MCP auth object.
+  The model receives only whether a delivery address is saved, never the full address;
+  confirmation IDs are also removed before model context and persistence.
+- **Evaluation:** Phase 1 direct-MCP baseline remains unchanged. A separate deterministic
+  conversational mode runs eleven scripted scenarios through the Genie BFF service and real
+  local MCP transport. It checks policy/tool flow, persistence, cart constraints, injection
+  resistance, and unauthorized placement. It does not measure live LLM quality; no paid
+  calls occur by default.
+- **Deferred:** SSE, order approval persistence/actions, React/Vite frontend, deployment,
+  live-provider conversational evaluation, and human MCP Inspector browser evidence.
 - **Accepted limitations (exact eight tools retained):** no MCP cart item removal or
   quantity reduction, no cart-clearing/restaurant switch while active, no MCP latest-order
   discovery in a fresh conversation, and no profile edits after onboarding.
 
-### Evaluation harness (Phase 1 implemented, direct MCP baseline only)
+### Evaluation harness (Phase 1 baseline and Phase 3 deterministic Genie mode)
 
 - `backend/app/evaluation/` contains typed models (`models.py`), fixture loading and
   isolated DB seeding (`fixtures.py`), declarative assertions (`assertions.py`),
@@ -152,10 +165,13 @@ flowchart LR
 - Results are written under `evals/results/<run_id>/` (git-ignored except README and
   `.gitkeep`) with `config.json`, `raw.jsonl`, `summary.json`, and `summary.md`; tokens,
   confirmation IDs, addresses, and Authorization headers are redacted.
-- **Direct MCP baseline vs future conversational evaluation:** direct baseline validates
-  MCP/tool/backend behavior only. Natural-language understanding, tool-selection quality,
-  clarification quality, and conversational task success are `NOT_APPLICABLE` until the
-  Genie BFF/agent exists; provider cost is `null` in Phase 1.
+- **Separate modes:** `direct_mcp_baseline` preserves its historical deterministic MCP
+  results. `conversational_genie` uses a scripted deterministic model, persisted Genie
+  session/conversation services, the LangGraph agent, and real local MCP. It reports
+  scenario success, clarifications, MCP calls, latency, dietary/allergen/budget violations,
+  injection resistance, unauthorized tool/placement attempts, cart mutations, and model
+  identity. Live provider cost is `null` unless a future metered live-provider runner is
+  explicitly implemented and used; this deterministic runner performs no paid calls.
 
 ### Genie BFF sessions and persistence (Phase 2 implemented)
 
@@ -188,17 +204,17 @@ flowchart LR
 - **Persistence:** `genie_sessions`, `genie_conversations`, `genie_messages`,
   `genie_conversation_events` with UUID PK/FKs, unique session hash, unique
   `(conversation_id, sequence)` for messages/events, and ownership enforced on every
-  read/append. Browser routes can create/list/get conversations and read messages/events
-  only; message/event appends and sensitive-key rejection live in the internal service
-  for future agent/tool use (no SSE/tool execution yet).
+  read/append. The authenticated message route accepts user text and invokes the agent;
+  it cannot fabricate assistant/tool messages or events. Sensitive event payload keys are
+  rejected by the internal service.
 - **Endpoints:** `POST /api/genie/session/{demo,register,login,logout}`,
   `GET /api/genie/session`, `POST/GET /api/genie/conversations`,
   `GET /api/genie/conversations/{id}`, `GET .../{id}/messages`, `GET .../{id}/events`.
   Existing `/api/v1/auth/*`, `/api/eval/token`, commerce, orders, and `/mcp` routes remain
   unchanged (route handlers now call the shared `accounts` service).
 - **Migration:** `0005` adds the four Genie tables; only guarded local
-  `twiggy_genie_test` was upgraded/downgraded/re-upgraded for verification. Agent, LLM,
-  SSE, approval execution, frontend, and deployment remain Phase 3–7 work.
+  `twiggy_genie_test` was upgraded/downgraded/re-upgraded for verification. SSE, approval
+  persistence/execution, frontend, and deployment remain later phase work.
 
 ### Existing REST architecture (Stages 1–4)
 

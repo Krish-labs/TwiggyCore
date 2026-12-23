@@ -398,9 +398,10 @@
 
 ### Phase 1 evaluation harness (implemented)
 
-- **Modes.** `direct_mcp_baseline` is implemented. `conversational_genie` is an explicit
-  future adapter and reports `NOT_AVAILABLE` (no Genie BFF/agent exists yet). Direct MCP
-  evaluation never claims to measure natural-language understanding, tool-selection
+- **Modes.** At Phase 1, only `direct_mcp_baseline` existed and conversational evaluation
+  was explicitly deferred. Phase 3 later added a separate deterministic
+  `conversational_genie` runner. Direct MCP evaluation never claims to measure
+  natural-language understanding, tool-selection
   quality, clarification quality, or conversational task success; those metrics are
   `NOT_APPLICABLE` until Genie exists. Provider cost is `null` because no model is used.
 - **Dataset and fixtures.** The supplied `twiggy_genie_v1` dataset is validated as 40
@@ -536,7 +537,45 @@
   re-upgrade to `0005` were verified. No production/Neon database or migration was
   touched. Safe local commands are documented in README and `docs/POSTGRES_TESTING.md`;
   test fixtures now require revision `0005`.
-- **Explicitly deferred to Phase 3–7:** LangGraph/agent, LLM adapter/provider keys, MCP
-  tool execution from Genie, SSE streaming/replay endpoints, order approval execution,
-  frontend, and deployment. Phase 2 persistence prepares for those phases but does not
-  claim tool execution or streaming exists.
+- **Explicitly deferred after Phase 2:** SSE streaming/replay endpoints, order approval
+  persistence and execution, frontend, and deployment. Phase 2 persistence prepares for
+  those phases; Phase 3 agent/tool execution is recorded below.
+
+## Stage 6 Phase 3 — Genie agent and MCP integration
+
+- **Graph and tool policy.** `backend/app/agents/graph.py` uses a bounded LangGraph
+  `StateGraph` with state construction, model, policy, execution, and finalization nodes.
+  `policies.py` validates model arguments against discovered JSON schemas, applies the
+  exact eight-tool allowlist, strips sensitive values, and blocks `place_order` until the
+  later approval workflow exists. Hard caps are 8 MCP calls, 2 identical attempts, and 3
+  consecutive tool failures; mutating tools are not retried.
+- **MCP auth classification.** Installed `mcp==2.4.0` converts HTTP non-2xx responses to
+  generic `MCPError(INTERNAL_ERROR)` without preserving status. The client `BearerAuth`
+  records the response status through `httpx2.Auth.async_auth_flow`; adapter errors are
+  classified by that integer status and exception types, never exception text. Only 401
+  and 403 become `MCP_AUTH_FAILED`; other HTTP errors and network failures are generic
+  safe unavailability errors. One client is opened per turn and closed on success/failure.
+- **Provider selection and dependencies.** `ScriptedModel` provides deterministic tests
+  and offline evaluation. The generic OpenAI-compatible adapter uses the already-required
+  `httpx` package. `langgraph` is the requested graph runtime, `jsonschema` validates the
+  discovered MCP input schema, and `httpx2` is required by the installed MCP 2.4.0 client
+  API and direct HTTP use in tests/evaluation; these are direct imports and remain pinned
+  or constrained in `pyproject.toml`.
+- **Custody and approval.** The token is decrypted for a turn and passed only to the
+  gateway's auth object; it is excluded from model state, prompts, messages, events, tool
+  traces, and return values. Full delivery addresses and confirmation IDs are stripped
+  before model context and persistence; the model receives only whether an address is
+  saved. The model cannot authorize an order: `place_order` is always policy blocked in
+  Phase 3. Explicit approval binding and high-value acknowledgement remain Phase 4 work,
+  so Genie cannot place orders in this phase.
+- **Conversational evaluation.** Added a separate `conversational_genie` mode. It uses eleven
+  deterministic scripted fixture conversations with the actual Genie turn service and
+  real local Streamable HTTP MCP server on isolated temporary SQLite. It reports its
+  scenario, tool, latency, guardrail, injection, authorization, and placement metrics
+  independently from historical direct-MCP artifacts. It is intentionally not a measure
+  of live LLM quality and makes no paid calls.
+- **Phase 3 verification recorded.** The full non-PostgreSQL suite passed (310 passed,
+  39 PostgreSQL tests deselected); focused real SDK auth tests passed. The guarded local
+  PostgreSQL suite could not run because `TEST_DATABASE_URL` was absent. The recorded
+  deterministic conversational run passed 11/11 scenarios; details and limitations are
+  in README and the Phase 3 `AI_USAGE.md` entry. Final PostgreSQL verification remains open.

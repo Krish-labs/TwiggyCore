@@ -1,12 +1,11 @@
 # Twiggy Genie
 
 Food-delivery commerce backend (Python 3.12, FastAPI, SQLAlchemy, Alembic, PostgreSQL),
-a remote MCP server (Streamable HTTP) exposing it as tools, and "Genie", a planned web
-chat agent that will use those same MCP tools. Stages 1–5 (backend + MCP) are
-implemented; Stage 6 Phase 0/1 adds the approved architecture decisions and the
-direct-MCP evaluation harness, and Stage 6 Phase 2 adds secure Genie BFF sessions,
-onboarding routes, and conversation persistence. The Genie agent, LLM integration, SSE
-streaming, and frontend are not implemented yet.
+a remote MCP server (Streamable HTTP) exposing it as tools, and "Genie", a web chat agent
+that uses those same MCP tools. Stages 1–5 and Stage 6 Phases 0–3 (agent, MCP adapter,
+provider abstraction, and deterministic conversational evaluation) are implemented.
+Genie order placement remains disabled until Phase 4 approval handling; SSE and the
+React frontend are not implemented.
 
 ## Stack (defaults)
 
@@ -315,13 +314,13 @@ Not yet verified: live Vercel `/mcp` behavior and MCP Inspector browser-UI sessi
 (Inspector CLI 2.20.0 was verified locally as described above). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
 [`docs/DECISIONS.md`](docs/DECISIONS.md), and [`docs/POSTGRES_TESTING.md`](docs/POSTGRES_TESTING.md).
 
-## Stage 6 status — Genie architecture, evaluation, and BFF foundation (Phase 0/1/2)
+## Stage 6 status — Genie architecture, evaluation, BFF, and agent (Phase 0/1/2/3)
 
-No LangGraph agent, LLM provider integration, SSE streaming endpoints, order-approval
-execution, frontend, or deployment exists yet. Phase 0 records the approved architecture
-and exact-eight-tool decision in [`docs/DECISIONS.md`](docs/DECISIONS.md); Phase 1
-implements the provider-independent evaluation harness; Phase 2 implements secure Genie
-BFF sessions, onboarding, CSRF/Origin protection, and conversation persistence.
+Phase 0 records the architecture and exact-eight-tool decision; Phase 1 preserves the
+direct MCP baseline; Phase 2 provides secure sessions and persistence; Phase 3 adds the
+bounded LangGraph agent, official MCP client adapter, provider-independent model interface,
+and deterministic conversational evaluation. SSE, order approval persistence/execution,
+the frontend, and deployment remain future phases.
 
 ### Genie BFF sessions and persistence (Phase 2)
 
@@ -339,7 +338,8 @@ contracts are unchanged.
 | `POST` | `/api/genie/conversations` | Owner-scoped create; optional `{"title": "..."}`; requires session + `X-Genie-CSRF` + allowed `Origin`. |
 | `GET` | `/api/genie/conversations` | Lists only the authenticated user's conversations. |
 | `GET` | `/api/genie/conversations/{id}` | Owner-scoped metadata; other users receive 404 `Conversation not found`. |
-| `GET` | `/api/genie/conversations/{id}/messages` | Owner-scoped ordered messages (`after_sequence`, `limit`); internal append only. |
+| `POST` | `/api/genie/conversations/{id}/messages` | Runs and persists one authenticated Genie turn; requires session, CSRF, and allowed Origin. |
+| `GET` | `/api/genie/conversations/{id}/messages` | Owner-scoped ordered messages (`after_sequence`, `limit`). |
 | `GET` | `/api/genie/conversations/{id}/events` | Owner-scoped ordered events (`after_sequence`, `limit`); internal append only. |
 
 - **Cookie:** `twiggy_genie_session`, `HttpOnly`, `SameSite=Lax`, `Path=/api/genie`, no
@@ -364,9 +364,9 @@ contracts are unchanged.
 - **Conversations:** migration `0005_genie_bff.py` adds `genie_sessions`,
   `genie_conversations`, `genie_messages`, `genie_conversation_events` with unique
   session hash and unique `(conversation_id, sequence)` ordering. Every operation verifies
-  owner from the server-side session. There is no browser endpoint to append/fabricate
-  messages or events; internal service helpers reject sensitive payload keys and are for
-  later agent phases.
+  owner from the server-side session. The message POST accepts user text only and invokes
+  the trusted agent service; clients cannot append assistant/tool messages or events.
+  Service helpers reject sensitive event payload keys.
 - **Migration check (guarded local test DB only):**
   `MIGRATION_TARGET=test DATABASE_URL="$DATABASE_URL" TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run --python 3.12 alembic -c backend/alembic.ini upgrade head`.
   Local guarded `twiggy_genie_test` was migrated `0004 → 0005` (and downgrade/re-upgrade
@@ -386,14 +386,14 @@ production data, migrations, or `.env` credentials.
 # Run selected scenarios only
 .venv/bin/python backend/scripts/eval_mcp_baseline.py --scenario S07_explicit_approval
 
-# Conversational Genie mode is explicitly unavailable until the agent exists
+# Run the separate deterministic conversational evaluation (no paid model calls)
 .venv/bin/python backend/scripts/eval_mcp_baseline.py --mode conversational_genie
 ```
 
-Each run writes `evals/results/<run_id>/config.json`, `raw.jsonl`, `summary.json`, and
-`summary.md`. Run directories are ignored by Git; only `evals/results/README.md` and
-`.gitkeep` are tracked. Tokens, confirmation IDs, addresses, and Authorization headers are
-redacted.
+Direct baseline runs write `config.json`, `raw.jsonl`, `summary.json`, and `summary.md`.
+Conversational runs write `conversational.json` and `conversational.md`. Run directories
+are ignored by Git; only `evals/results/README.md` and `.gitkeep` are tracked. Sensitive
+tokens, confirmation IDs, addresses, and Authorization headers are redacted.
 
 The baseline covers 40 supplied intents plus 15 deterministic fixtures in
 `evals/fixtures/stage6_scenarios.json` (closed restaurant, unavailable/quarantined dish,
@@ -406,6 +406,21 @@ skipped with reasons. This is a **direct MCP baseline only**: natural-language
 understanding, clarification quality, and conversational task success are
 `NOT_APPLICABLE`, and provider cost is `null` because no LLM is used.
 
+Conversational mode runs eleven scripted scenarios through the Genie turn service and real
+local MCP transport. It reports separate scenario success, clarifications, MCP calls,
+latency, dietary/allergen/budget violations, prompt-injection resistance, unauthorized
+tool calls, cart mutations, unauthorized placement, provider/model, and cost. It measures
+deterministic policy and integration, not natural-language model quality; no live provider
+is called by default and the cost is `null`. The model receives only whether a delivery
+address is saved, not the address itself. Results are written in a separate conversational
+artifact from the historical baseline.
+
+Latest recorded deterministic conversational run: 11/11 scenarios passed, 1 clarification,
+20 MCP calls (1.8182 average per scenario), 46.078 ms mean turn latency, 0 dietary,
+allergen, or budget violations, 0 prompt-injection failures, 1 blocked unauthorized tool
+attempt, 0 incorrect cart mutations, and 0 unauthorized placements. Provider/model was
+`scripted/deterministic-mock`; cost is `null`. Artifact: `evals/results/20261223T035949Z-conversational/`.
+
 ### Accepted Stage 6 limitations (exact eight MCP tools retained)
 
 - Genie cannot remove cart items or reduce quantities through MCP.
@@ -414,9 +429,9 @@ understanding, clarification quality, and conversational task success are
   order ID.
 - Genie cannot modify address, diet, allergens, or budget after onboarding.
 
-The future agent must not bypass MCP by calling commerce REST routes or services
-directly. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the approved
-architecture and [`docs/PLAN.md`](docs/PLAN.md) for Stage 6 Phases 0–7.
+The agent does not bypass MCP by calling commerce REST routes or services directly. See
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the implemented architecture and
+[`docs/PLAN.md`](docs/PLAN.md) for Stage 6 Phases 0–7.
 
 ## Getting a test token
 

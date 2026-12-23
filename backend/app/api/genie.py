@@ -30,6 +30,8 @@ from backend.app.schemas.genie import (
     GenieConversationResponse,
     GenieMessageResponse,
     GenieSessionResponse,
+    GenieTurnRequest,
+    GenieTurnResponse,
 )
 from backend.app.services.accounts import (
     DuplicateAccountError,
@@ -39,6 +41,7 @@ from backend.app.services.accounts import (
     issue_token_for_user,
     register_identity,
 )
+from backend.app.services.genie_agent import GenieAgentError, run_genie_turn
 from backend.app.services.genie_conversations import (
     ConversationNotFoundError,
     create_conversation,
@@ -260,6 +263,40 @@ def list_genie_conversations(
 ):
     rows = list_conversations(db, user_id=session.user_id, limit=limit)
     return [_conversation_response(row) for row in rows]
+
+
+@router.post(
+    "/api/genie/conversations/{conversation_id}/messages",
+    response_model=GenieTurnResponse,
+)
+async def create_genie_turn(
+    conversation_id: uuid.UUID,
+    payload: GenieTurnRequest,
+    request: Request,
+    session: GenieSession = Depends(require_genie_csrf_session),
+    db: Session = Depends(get_db),
+):
+    """Run one conversational turn for the authenticated owner.
+
+    Only a user message can be submitted. Assistant/tool messages and events are
+    written exclusively by trusted internal services.
+    """
+    raw_session_id = get_raw_session_id(request)
+    try:
+        result = await run_genie_turn(
+            db,
+            raw_session_id=raw_session_id or "",
+            conversation_id=conversation_id,
+            user_message=payload.content,
+        )
+    except GenieAgentError as exc:
+        raise HTTPException(exc.status_code, exc.message) from None
+    return GenieTurnResponse(
+        conversation_id=result.conversation_id,
+        message=result.message,
+        status=result.status,
+        error_code=result.error_code,
+    )
 
 
 @router.get(

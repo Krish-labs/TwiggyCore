@@ -535,9 +535,9 @@ def test_jsonl_serialization_summary_generation_config_and_command(tmp_path):
     assert render_summary_markdown(summary).startswith("# Stage 6 Evaluation Summary")
 
 
-def test_conversational_mode_is_explicitly_unavailable():
+def test_conversational_mode_is_a_separate_deterministic_run():
     status = get_conversational_adapter_status()
-    assert status["status"] == "NOT_AVAILABLE"
-    assert "NOT_APPLICABLE" in status["reason"]
+    assert status["status"] == "AVAILABLE_DETERMINISTIC"
+    assert "does not measure live model quality" in status["reason"]
     with pytest.raises(EvaluationModeUnavailable):
         run_evaluation(EvaluationSettings(evaluation_mode="conversational_genie"))
