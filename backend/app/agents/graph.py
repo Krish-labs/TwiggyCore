@@ -25,7 +25,12 @@ from backend.app.agents.policies import (
     sanitized_preview_result,
 )
 from backend.app.agents.prompts import build_initial_messages
-from backend.app.agents.providers import ChatModel, ModelError, ModelToolSpec, ModelTurn
+from backend.app.agents.providers import (
+    ChatModel,
+    ModelError,
+    ModelToolSpec,
+    ModelTurn,
+)
 from backend.app.agents.state import (
     HARD_MAX_MODEL_CALLS,
     AgentMessage,
@@ -42,6 +47,7 @@ from backend.app.services.genie_mcp_client import (
 )
 
 logger = logging.getLogger(__name__)
+MAX_STREAMED_ASSISTANT_CHARS = 8_000
 
 FALLBACK_MESSAGES = {
     "completed": "I don't have a response for that request.",
@@ -73,6 +79,9 @@ class AgentGraphDependencies:
     model: ChatModel
     gateway: McpToolGateway | Any
     tools_by_name: dict[str, Any]
+    before_tool_call: Any | None = None
+    after_tool_call: Any | None = None
+    on_event: Any | None = None
 
     def model_tool_specs(self) -> list[ModelToolSpec]:
         specs: list[ModelToolSpec] = []
@@ -120,7 +129,35 @@ def build_agent_graph(deps: AgentGraphDependencies):
             return {"stop_reason": "max_model_calls"}
         tools = deps.model_tool_specs()
         try:
-            turn: ModelTurn = await deps.model.generate(messages=state.messages, tools=tools)
+            turn: ModelTurn | None = None
+            streamed_chars = 0
+            stream = getattr(deps.model, "generate_stream", None)
+            if callable(stream):
+                async for item in stream(messages=state.messages, tools=tools):
+                    if item.delta and deps.on_event is not None:
+                        remaining = MAX_STREAMED_ASSISTANT_CHARS - streamed_chars
+                        if remaining <= 0:
+                            continue
+                        delta = item.delta[:remaining]
+                        streamed_chars += len(delta)
+                        deps.on_event(
+                            "assistant_delta",
+                            {"conversation_id": state.conversation_id, "delta": delta},
+                        )
+                    if item.turn is not None:
+                        turn = item.turn
+            else:
+                turn = await deps.model.generate(messages=state.messages, tools=tools)
+                if turn.content and deps.on_event is not None:
+                    deps.on_event(
+                        "assistant_delta",
+                        {
+                            "conversation_id": state.conversation_id,
+                            "delta": turn.content[:MAX_STREAMED_ASSISTANT_CHARS],
+                        },
+                    )
+            if turn is None:
+                raise ModelError("The language model returned an incomplete stream.")
         except ModelError as exc:
             logger.warning(
                 "Genie model error code=%s conversation_id=%s",
@@ -276,9 +313,13 @@ def build_agent_graph(deps: AgentGraphDependencies):
             tool_call_count += 1
             sanitized_args = sanitize_tool_payload(call.arguments, tool_name=call.name)
             sanitized_args = sanitized_args if isinstance(sanitized_args, dict) else {}
+            if deps.before_tool_call is not None:
+                deps.before_tool_call(call)
             try:
                 outcome: ToolCallOutcome = await deps.gateway.call_tool(call.name, call.arguments)
             except MCPClientError as exc:
+                if deps.after_tool_call is not None:
+                    deps.after_tool_call(call, None, exc)
                 consecutive_failures += 1
                 message = exc.safe_message
                 messages.append(
@@ -323,6 +364,8 @@ def build_agent_graph(deps: AgentGraphDependencies):
                 executed_ids.add(call.id)
                 continue
             except Exception as exc:  # defensive: never expose raw exception details
+                if deps.after_tool_call is not None:
+                    deps.after_tool_call(call, None, exc)
                 logger.warning(
                     "Genie unexpected tool error type=%s conversation_id=%s",
                     type(exc).__name__,
@@ -365,6 +408,9 @@ def build_agent_graph(deps: AgentGraphDependencies):
                 )
                 executed_ids.add(call.id)
                 continue
+
+            if deps.after_tool_call is not None:
+                outcome = deps.after_tool_call(call, outcome, None) or outcome
 
             duration = round(float(outcome.duration_ms), 3)
             if not outcome.ok:

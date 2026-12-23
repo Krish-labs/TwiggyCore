@@ -82,8 +82,8 @@ def postgres_test_engine():
             revision = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one_or_none()
-            if revision != "0005":
-                raise RuntimeError("PostgreSQL test database must already be migrated to 0005")
+            if revision != "0006":
+                raise RuntimeError("PostgreSQL test database must already be migrated to 0006")
         yield engine
     finally:
         engine.dispose()

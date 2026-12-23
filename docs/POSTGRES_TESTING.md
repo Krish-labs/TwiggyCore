@@ -54,7 +54,7 @@ uv run --python 3.12 alembic -c backend/alembic.ini upgrade head
 
 This explicit command is separate from test execution. Pytest fixtures do not
 create databases or run migrations; they require the test database to already
-be at Alembic revision `0005` (`0005_genie_bff.py`, Stage 6 Phase 2). Do not use
+be at Alembic revision `0006` (`0006_genie_approval_streaming.py`, Stage 6 Phase 4). Do not use
 an arbitrary URL override to target a database, and never run this command
 against Neon or production. For rollback verification on the guarded test
 database only: `MIGRATION_TARGET=test DATABASE_URL="$DATABASE_URL"

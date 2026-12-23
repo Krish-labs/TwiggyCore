@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import inspect
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 from urllib.parse import urlparse
@@ -20,6 +20,8 @@ from urllib.parse import urlparse
 import httpx
 
 from backend.app.agents.state import AgentMessage, AgentToolCall
+
+MAX_STREAM_RESPONSE_CHARS = 32_000
 
 
 class ModelError(RuntimeError):
@@ -69,6 +71,12 @@ class ModelTurn:
     finish_reason: str | None = None
 
 
+@dataclass(frozen=True)
+class ModelStreamEvent:
+    delta: str | None = None
+    turn: ModelTurn | None = None
+
+
 class ChatModel(Protocol):
     provider_name: str
     model_name: str
@@ -95,6 +103,7 @@ class ScriptedModel:
         default_content: str = "I couldn't complete that request.",
         provider_name: str = "scripted",
         model_name: str = "deterministic-mock",
+        stream_chunks: Sequence[str] | None = None,
     ):
         self._turns = list(turns or [])
         self._responder = responder
@@ -102,6 +111,7 @@ class ScriptedModel:
         self.default_content = default_content
         self.provider_name = provider_name
         self.model_name = model_name
+        self._stream_chunks = list(stream_chunks or [])
         self.calls: list[dict[str, Any]] = []
 
     async def generate(
@@ -123,6 +133,15 @@ class ScriptedModel:
             self._index += 1
             return turn
         return ModelTurn(content=self.default_content)
+
+    async def generate_stream(
+        self, *, messages: list[AgentMessage], tools: list[ModelToolSpec]
+    ) -> AsyncIterator[ModelStreamEvent]:
+        turn = await self.generate(messages=messages, tools=tools)
+        if turn.content:
+            for chunk in self._stream_chunks or [turn.content]:
+                yield ModelStreamEvent(delta=chunk)
+        yield ModelStreamEvent(turn=turn)
 
 
 def _openai_messages(messages: list[AgentMessage]) -> list[dict[str, Any]]:
@@ -291,6 +310,94 @@ class OpenAICompatibleModel:
             finish_reason=data["choices"][0].get("finish_reason"),
         )
 
+    async def generate_stream(
+        self, *, messages: list[AgentMessage], tools: list[ModelToolSpec]
+    ) -> AsyncIterator[ModelStreamEvent]:
+        body: dict[str, Any] = {
+            "model": self._model_name,
+            "messages": _openai_messages(messages),
+            "stream": True,
+        }
+        if tools:
+            body["tools"] = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": spec.name,
+                        "description": spec.description,
+                        "parameters": spec.input_schema,
+                    },
+                }
+                for spec in tools
+            ]
+            body["tool_choice"] = "auto"
+        headers = {
+            "Authorization": f"Bearer {self._api_key}",
+            "Content-Type": "application/json",
+        }
+        text_parts: list[str] = []
+        text_size = 0
+        call_parts: dict[int, dict[str, str]] = {}
+        try:
+            async with httpx.AsyncClient(
+                timeout=self._timeout, transport=self._transport
+            ) as client:
+                async with client.stream(
+                    "POST", f"{self._base_url}/chat/completions", headers=headers, json=body
+                ) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if payload == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(payload)
+                            delta = chunk["choices"][0].get("delta", {})
+                        except (ValueError, KeyError, IndexError, TypeError):
+                            raise ModelResponseError() from None
+                        text = delta.get("content")
+                        if isinstance(text, str) and text:
+                            remaining = MAX_STREAM_RESPONSE_CHARS - text_size
+                            if remaining <= 0:
+                                continue
+                            text = text[:remaining]
+                            text_parts.append(text)
+                            text_size += len(text)
+                            yield ModelStreamEvent(delta=text)
+                        for call in delta.get("tool_calls", []) or []:
+                            index = call.get("index")
+                            if not isinstance(index, int):
+                                raise ModelToolCallError()
+                            part = call_parts.setdefault(
+                                index, {"id": "", "name": "", "arguments": ""}
+                            )
+                            if isinstance(call.get("id"), str):
+                                part["id"] += call["id"]
+                            function = call.get("function") or {}
+                            for key in ("name", "arguments"):
+                                if isinstance(function.get(key), str):
+                                    part[key] += function[key]
+                                    if len(part[key]) > MAX_STREAM_RESPONSE_CHARS:
+                                        raise ModelToolCallError()
+        except httpx.TimeoutException:
+            raise ModelUnavailableError("The language model provider timed out.") from None
+        except httpx.HTTPError:
+            raise ModelUnavailableError() from None
+        except ValueError:
+            raise ModelResponseError() from None
+        calls = _parse_tool_calls(
+            [
+                {
+                    "id": item["id"],
+                    "function": {"name": item["name"], "arguments": item["arguments"]},
+                }
+                for _index, item in sorted(call_parts.items())
+            ]
+        )
+        yield ModelStreamEvent(turn=ModelTurn(content="".join(text_parts) or "", tool_calls=calls))
+
 
 def get_model_provider(config=None) -> ChatModel:
     """Build the configured provider or fail clearly without making paid calls."""
@@ -334,6 +441,7 @@ __all__ = [
     "ModelResponseError",
     "ModelToolCallError",
     "ModelToolSpec",
+    "ModelStreamEvent",
     "ModelTurn",
     "ModelUnavailableError",
     "OpenAICompatibleModel",

@@ -2,10 +2,10 @@
 
 Food-delivery commerce backend (Python 3.12, FastAPI, SQLAlchemy, Alembic, PostgreSQL),
 a remote MCP server (Streamable HTTP) exposing it as tools, and "Genie", a web chat agent
-that uses those same MCP tools. Stages 1–5 and Stage 6 Phases 0–3 (agent, MCP adapter,
-provider abstraction, and deterministic conversational evaluation) are implemented.
-Genie order placement remains disabled until Phase 4 approval handling; SSE and the
-React frontend are not implemented.
+that uses those same MCP tools. Stage 6 Phases 0–4 are implemented: secure BFF sessions,
+the LangGraph agent, encrypted durable order approval, and persisted SSE streaming.
+`place_order` is excluded from all model tool lists and can be called only by the trusted
+approval service after authenticated user actions. The React frontend is not implemented.
 
 ## Stack (defaults)
 
@@ -42,7 +42,7 @@ docs/        # BRIEF.md, PLAN.md, DECISIONS.md, AI_USAGE.md
    the server's `pg_hba.conf` allows that local account to connect without a password.
 4. Alembic requires an explicit target. Development: `MIGRATION_TARGET=development DATABASE_URL="$DATABASE_URL" uv run --python 3.12 alembic -c backend/alembic.ini upgrade head`. Test: `MIGRATION_TARGET=test DATABASE_URL="$DATABASE_URL" TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run --python 3.12 alembic -c backend/alembic.ini upgrade head`. Test target validation requires the exact
    `twiggy_genie_test` database and a different normalized host/port/database target.
-   Migration head is `0005` (`0005_genie_bff.py`). Never target Neon or production with
+   Migration head is `0006` (`0006_genie_approval_streaming.py`). Never target Neon or production with
    these commands.
 4a. For Genie BFF sessions, generate a local base64-encoded 32-byte AES-256-GCM key
    (`python -c "import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())"`)
@@ -74,7 +74,7 @@ services as the REST API), money in integer paise, supplied dataset IDs preserve
 
 ## Stage 3 status — commerce API and carts
 
-Migration `0003` (the local guarded test database is now required at `0005` after Stage 6 Phase 2)
+Migration `0003` (the local guarded test database is now required at `0006` after Stage 6 Phase 4)
 adds `carts` and `cart_items`. Guardrails live in `backend/app/services/` so the future MCP
 server can share them; the REST routes are thin wrappers. All money is integer paise;
 cart prices and totals are recomputed from the database.
@@ -130,7 +130,7 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" \
 
 Migration `0004` adds `order_confirmations`, `orders` and `order_items`. It is purely
 additive; Stage 4 required revision `0004` and the local guarded PostgreSQL test database
-is now required at current head `0005` (Stage 6 Phase 2 adds Genie BFF tables).
+is now required at current head `0006` (Stage 6 Phase 4 adds durable approvals and turns).
 
 | Method | Path | Notes |
 |---|---|---|
@@ -301,7 +301,7 @@ disable DNS-rebinding protection. See `.env.example`
 # All non-PostgreSQL tests (includes real loopback MCP protocol/auth/workflow tests)
 .venv/bin/python -m pytest backend/tests -m "not postgres" -q
 
-# Guarded PostgreSQL suite (uses local twiggy_genie_test at revision 0005)
+# Guarded PostgreSQL suite (uses local twiggy_genie_test at revision 0006)
 DATABASE_URL='postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie' \
 TEST_DATABASE_URL='postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie_test' \
 .venv/bin/python -m pytest backend/tests -m postgres -q
@@ -314,13 +314,14 @@ Not yet verified: live Vercel `/mcp` behavior and MCP Inspector browser-UI sessi
 (Inspector CLI 2.20.0 was verified locally as described above). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md),
 [`docs/DECISIONS.md`](docs/DECISIONS.md), and [`docs/POSTGRES_TESTING.md`](docs/POSTGRES_TESTING.md).
 
-## Stage 6 status — Genie architecture, evaluation, BFF, and agent (Phase 0/1/2/3)
+## Stage 6 status — Genie architecture, evaluation, BFF, agent, streaming, and approval (Phase 0–4)
 
 Phase 0 records the architecture and exact-eight-tool decision; Phase 1 preserves the
 direct MCP baseline; Phase 2 provides secure sessions and persistence; Phase 3 adds the
 bounded LangGraph agent, official MCP client adapter, provider-independent model interface,
-and deterministic conversational evaluation. SSE, order approval persistence/execution,
-the frontend, and deployment remain future phases.
+and deterministic conversational evaluation. Phase 4 adds durable user approval and
+high-value acknowledgement, MCP-only placement, idempotent turns, and SSE replay. The
+frontend and deployment remain future phases.
 
 ### Genie BFF sessions and persistence (Phase 2)
 
@@ -338,9 +339,14 @@ contracts are unchanged.
 | `POST` | `/api/genie/conversations` | Owner-scoped create; optional `{"title": "..."}`; requires session + `X-Genie-CSRF` + allowed `Origin`. |
 | `GET` | `/api/genie/conversations` | Lists only the authenticated user's conversations. |
 | `GET` | `/api/genie/conversations/{id}` | Owner-scoped metadata; other users receive 404 `Conversation not found`. |
-| `POST` | `/api/genie/conversations/{id}/messages` | Runs and persists one authenticated Genie turn; requires session, CSRF, and allowed Origin. |
+| `POST` | `/api/genie/conversations/{id}/messages` | Runs and persists one authenticated Genie turn; requires an `Idempotency-Key`, session, CSRF, and allowed Origin. |
+| `POST` | `/api/genie/conversations/{id}/messages/stream` | Fetch/ReadableStream SSE; requires an `Idempotency-Key`, session, CSRF, and allowed Origin. Reuse the key to attach/replay; pass `Last-Event-ID` to resume after a sequence. |
 | `GET` | `/api/genie/conversations/{id}/messages` | Owner-scoped ordered messages (`after_sequence`, `limit`). |
 | `GET` | `/api/genie/conversations/{id}/events` | Owner-scoped ordered events (`after_sequence`, `limit`); internal append only. |
+| `GET` | `/api/genie/pending-orders/{id}` | Safe pending summary/status; session, ownership, Origin, and CSRF required. |
+| `POST` | `/api/genie/pending-orders/{id}/approve` | Direct authenticated approval. At or below ₹2,000, invokes placement through official MCP; above it returns `AWAITING_HIGH_VALUE_ACK`. |
+| `POST` | `/api/genie/pending-orders/{id}/acknowledge-high-value` | Separate authenticated action required above ₹2,000; then placement goes through official MCP. |
+| `POST` | `/api/genie/pending-orders/{id}/reject` | Rejects the local pending approval; Stage 4 confirmation then expires unused. |
 
 - **Cookie:** `twiggy_genie_session`, `HttpOnly`, `SameSite=Lax`, `Path=/api/genie`, no
   `Domain`, `Max-Age` equal to `GENIE_SESSION_TTL_HOURS`, `Secure` by default
@@ -367,10 +373,32 @@ contracts are unchanged.
   owner from the server-side session. The message POST accepts user text only and invokes
   the trusted agent service; clients cannot append assistant/tool messages or events.
   Service helpers reject sensitive event payload keys.
+- **Durable approval and idempotency:** migration `0006_genie_approval_streaming.py` adds
+  `genie_turns`, `genie_tool_executions`, and `genie_pending_orders`. Turn keys are unique
+  per user and bound to a request hash. Tool intent is committed before MCP execution; only
+  safe result summaries are stored. A stale in-flight mutation becomes `OUTCOME_UNKNOWN`
+  and is never automatically retried. Stage 4 confirmation IDs are AES-256-GCM encrypted
+  with fresh nonces and AAD bound to pending-order, user, and conversation IDs. Only the
+  opaque pending-order UUID and sanitized preview reach model/browser context. Model tool
+  registration permanently excludes `place_order`; the approval service alone calls it.
+- **SSE event protocol:** each event has a stable `conversation_id:sequence` ID, event name,
+  and JSON data with conversation, turn, sequence, and safe payload. Events are written to
+  `genie_conversation_events` before being sent. Supported event names include
+  `turn_started`, `assistant_delta`, `tool_call_started`, `tool_call_completed`,
+  `tool_call_failed`, `cart_updated`, `order_preview`, `approval_required`,
+  `high_value_ack_required`, `order_placed`, `order_rejected`, `assistant_completed`, and
+  `error`. OpenAI-compatible provider deltas are streamed as received; non-streaming
+  providers return one completed-text delta. Scripted tests supply deterministic chunks.
+- **Reconnect and process lifecycle:** resend the same POST and idempotency key to attach
+  or replay; `Last-Event-ID` skips already processed event sequences. Completed turns and
+  mutations are not rerun. A browser disconnect leaves the server task running. After a
+  process restart, an active turn remains stored until the same key is resumed; after ten
+  minutes stale mutation intents are marked unknown. No distributed worker or automatic
+  reconciliation is implemented, so ambiguous placements require manual reconciliation.
 - **Migration check (guarded local test DB only):**
   `MIGRATION_TARGET=test DATABASE_URL="$DATABASE_URL" TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run --python 3.12 alembic -c backend/alembic.ini upgrade head`.
-  Local guarded `twiggy_genie_test` was migrated `0004 → 0005` (and downgrade/re-upgrade
-  verified); no production/Neon migration was run.
+  Local guarded `twiggy_genie_test` was upgraded `0005 → 0006`, then downgraded to `0005`
+  and re-upgraded; no production/Neon migration was run.
 
 ### Evaluation harness
 

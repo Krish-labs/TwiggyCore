@@ -579,3 +579,33 @@
   PostgreSQL suite could not run because `TEST_DATABASE_URL` was absent. The recorded
   deterministic conversational run passed 11/11 scenarios; details and limitations are
   in README and the Phase 3 `AI_USAGE.md` entry. Final PostgreSQL verification remains open.
+- **Phase 4 durable approval and streaming.** Migration `0006` adds unique per-user
+  idempotent turns, write-ahead tool execution records, and pending-order approval state.
+  `place_order` remains permanently excluded from model-visible tool registration; only
+  the approval service invokes it through the official MCP client. Preview handling
+  encrypts the raw Stage 4 confirmation with the existing AES-256-GCM cipher and fresh
+  nonce, using AAD bound to pending-order, user, and conversation IDs, before returning a
+  sanitized summary. Pending-order UUIDs are opaque references and every API operation
+  checks session, owner, Origin, and CSRF. Low-value orders place after one explicit
+  authenticated approval; totals strictly above 200000 paise require a separate
+  authenticated high-value action. Rejection blocks Genie use but cannot revoke the
+  unused Stage 4 confirmation because no such MCP tool exists; it expires normally.
+- **Phase 4 mutation recovery.** Turn idempotency is persisted before execution. Every
+  MCP tool call has a committed intent before transport and a safe outcome after transport.
+  A stale call becomes `OUTCOME_UNKNOWN`; mutation calls are never automatically retried.
+  Stage 4's confirmation-based idempotency could support a later reconciliation operation,
+  but no automatic reconciliation was added because an ambiguous response is not proof of
+  success. Concurrent approval uses a locked pending row plus conditional `READY_TO_PLACE`
+  claim before the MCP call. Stage 4 remains authoritative for current cart, delivery,
+  price, confirmation expiry, and atomic order idempotency.
+- **Phase 4 SSE.** POST streaming requires an idempotency key and stores event payloads
+  before delivery. Conversation event sequences are serialized by the existing conversation
+  row lock; the stable event ID is `{conversation_id}:{sequence}`. A retry with the same
+  request attaches to a running turn or replays persisted events; a changed request under
+  the same key is rejected. OpenAI-compatible streaming forwards actual SSE deltas; the
+  deterministic model can emit configured test chunks, and models without stream support
+  produce one complete-text delta. Disconnect leaves work running because cancelling an
+  in-flight MCP mutation could create a false outcome. No distributed worker or durable
+  queue was added. A process restart leaves a turn pending until stale recovery at ten
+  minutes, which marks uncertain mutations unknown and requires manual reconciliation.
+  A browser frontend, live-provider evaluation, and deployment remain later phases.

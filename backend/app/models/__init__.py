@@ -4,7 +4,15 @@ from .base import Base
 from .cart import Cart, CartItem
 from .dish import Dish
 from .dish_allergen import KNOWN_ALLERGENS, DishAllergen
-from .genie import GenieConversation, GenieConversationEvent, GenieMessage, GenieSession
+from .genie import (
+    GenieConversation,
+    GenieConversationEvent,
+    GenieMessage,
+    GeniePendingOrder,
+    GenieSession,
+    GenieToolExecution,
+    GenieTurn,
+)
 from .order import (
     CANCELLABLE_ORDER_STATUSES,
     HIGH_VALUE_THRESHOLD_PAISE,
@@ -39,6 +47,9 @@ __all__ = [
     "GenieConversation",
     "GenieMessage",
     "GenieConversationEvent",
+    "GenieTurn",
+    "GenieToolExecution",
+    "GeniePendingOrder",
     "ORDER_STATUSES",
     "LIFECYCLE_ORDER",
     "CANCELLABLE_ORDER_STATUSES",

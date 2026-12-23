@@ -152,16 +152,19 @@ Stage 6 is consistently numbered as Phases 0–7. Stages 1–5 above remain unch
 - [x] Add deterministic graph, persistence, policy, prompt-injection, schema, auth custody/isolation, and real SDK transport tests
 - [x] Add separate deterministic conversational evaluation using six fixture conversations and real local Streamable HTTP MCP; preserve the direct-MCP baseline and report conversational metrics separately
 
-**Done when:** integration tests prove no unapproved/duplicate placement, tool errors are safe, and injection fixtures are ignored by the agent. Agent acceptance tests passed with placement disabled; explicit approval persistence/actions remain Phase 4. Final stage closeout remains pending because the guarded PostgreSQL suite could not run without `TEST_DATABASE_URL`.
+**Done when:** integration tests prove no unapproved/duplicate placement, tool errors are safe, and injection fixtures are ignored by the agent. Agent acceptance tests passed with model placement disabled; Phase 4 has since added trusted server-side placement after explicit user actions. The guarded PostgreSQL regression suite passes at revision `0006`.
 
-### Phase 4: Streaming API and order approval UX
+### Phase 4: Streaming API and durable order approval (implemented; verification recorded below)
 
-- [ ] Implement SSE event contract (assistant deltas, real tool started/completed/failed, cart updated, approval required, order placed, done/error)
-- [ ] Persist event sequence for reconnect/replay; support cancellation without falsely cancelling an in-flight order
-- [ ] Refresh live cart from backend `view_cart`; never compute authoritative prices in UI
-- [ ] Add explicit approval action and separate high-value acknowledgement action
+- [x] Implement POST SSE event contract with provider deltas, tool lifecycle, cart, preview, approval, placement, and safe error events
+- [x] Persist events before delivery; unique conversation sequence + idempotent turn replay; disconnect leaves active work running without automatic mutation retry
+- [x] Emit cart changes only from backend MCP results; keep authoritative prices in Stage 4
+- [x] Add durable explicit approval and separate high-value acknowledgement actions; keep `place_order` permanently out of model tool registration
+- [x] Add encrypted pending confirmation custody, write-ahead tool execution records, safe unknown-outcome states, and owner/Origin/CSRF checks
+- [x] Verify guarded `0005 → 0006 → 0005 → 0006` migration cycle on local `twiggy_genie_test`
+- [x] Run Phase 4 unit/API/official MCP integration tests and guarded PostgreSQL concurrent approval test
 
-**Done when:** contract tests cover every event, reconnect, cancellation, and preview-without-approval behavior.
+**Done when:** preview confirmations stay encrypted/server-only, explicit actions gate placement, duplicate turns/mutations do not repeat, safe SSE events replay, and guarded concurrency tests prove one placement attempt. A disconnected client does not cancel an in-flight tool. Process restarts do not resume mutations; stale turns become failed/unknown after ten minutes and require manual reconciliation.
 
 ### Phase 5: React + Vite frontend
 

@@ -96,16 +96,20 @@ The tools never set this flag automatically and never combine preview and placem
   exercise the production app over a real loopback uvicorn server with the official MCP
   client.
 
-### Stage 6 Genie architecture (Phases 0–3 agent implementation)
+### Stage 6 Genie architecture (Phases 0–4 implementation)
 
 ```mermaid
 flowchart LR
     B[React + Vite Browser] -->|HTTPS + HttpOnly session cookie| BFF[FastAPI Genie BFF<br/>session/auth, conversation state,<br/>approval gate, SSE]
-    BFF -->|one persisted user/assistant turn| A[LangGraph Genie agent]
+    BFF -->|idempotent turn + persisted SSE events| A[LangGraph Genie agent]
     A -->|Official Python mcp.Client<br/>Streamable HTTP + server-side bearer token| M[Existing TwiggyCore /mcp]
     M --> T[Exactly eight Stage 5 tools]
     T --> S[Existing Stage 3/4 commerce services]
+    BFF -->|explicit approval only| P[Durable approval service]
+    P -->|official mcp.Client place_order| M
     S --> DB[(PostgreSQL)]
+    BFF --> DB
+    P --> DB
 ```
 
 - **Frontend:** React + Vite + TypeScript (static build; future Phase 5).
@@ -123,11 +127,34 @@ flowchart LR
   eight-tool allowlist, schema validation before calls, and one per-turn client lifecycle.
   HTTP auth failures use a status captured in the `httpx2` auth response flow because MCP
   2.4.0 maps non-2xx responses to generic protocol errors. No REST/service fallback exists.
-- **Order placement boundary:** Genie currently blocks `place_order` in policy. Preview
-  output strips raw confirmation IDs before model context, events, traces, and persistence.
-  No model-generated approval or high-value acknowledgement can authorize placement.
-  Explicit approval and confirmation binding remain Phase 4 work; direct MCP order
-  placement continues to use the Stage 4 authoritative confirmation service.
+- **Order placement boundary:** `place_order` remains permanently absent from model tool
+  registration and blocked in graph policy. The trusted approval service alone calls it
+  through the official MCP client after authenticated user approval. Preview results are
+  intercepted before model state; the Stage 4 confirmation is AES-256-GCM encrypted with
+  fresh nonce and AAD bound to pending-order, user, and conversation IDs. Only a safe
+  summary and opaque pending-order UUID reach the model/browser. Stage 4 remains authoritative
+  for cart, destination, price, expiry, and confirmation validation.
+- **Approval state:** migration `0006` persists pending order state, timestamps, hashes,
+  and placement outcomes. Orders at or below ₹2,000 place after explicit approval. Orders
+  above ₹2,000 require a separate authenticated high-value acknowledgement. Rejection
+  blocks local placement; Stage 4 has no unused-confirmation revocation tool, so the
+  underlying confirmation remains unusable through Genie and expires normally.
+- **Turn execution and SSE:** each message requires a per-user idempotency key. A unique
+  durable turn stores request hash and final safe result; same-key retries replay or attach
+  to existing events and never rerun tools. Tool intents are committed before MCP calls;
+  safe outcomes are committed afterward. A stale in-flight mutation is marked
+  `OUTCOME_UNKNOWN`, with no automatic retry. Events are persisted before delivery and use
+  unique monotonically increasing per-conversation sequences and stable SSE IDs. Reconnect
+  uses the same POST and idempotency key plus `Last-Event-ID` to replay later events.
+  Browser disconnect does not cancel a possible mutation; the task continues in-process.
+  Process restart leaves a turn pending until stale recovery marks uncertain mutations
+  `OUTCOME_UNKNOWN` after ten minutes. There is no distributed job runner or automatic
+  reconciliation of an uncertain Stage 4 placement.
+- **Streaming:** the POST stream is consumed with authenticated Fetch/ReadableStream. The
+  OpenAI-compatible adapter forwards actual provider deltas; providers without streaming
+  use a single completed-text delta, not fabricated chunks. Scripted tests can provide
+  deterministic chunks. Tool calls and results are separate safe events; internal graph
+  state and reasoning are never serialized.
 - **Session/persistence:** `POST /api/genie/conversations/{id}/messages` authenticates the
   cookie session, decrypts the associated token for that turn, loads bounded owner-scoped
   history and profile, runs the graph, and persists one user message, one assistant
@@ -139,8 +166,8 @@ flowchart LR
   local MCP transport. It checks policy/tool flow, persistence, cart constraints, injection
   resistance, and unauthorized placement. It does not measure live LLM quality; no paid
   calls occur by default.
-- **Deferred:** SSE, order approval persistence/actions, React/Vite frontend, deployment,
-  live-provider conversational evaluation, and human MCP Inspector browser evidence.
+- **Deferred:** React/Vite frontend, deployment, live-provider conversational evaluation,
+  and human MCP Inspector browser evidence.
 - **Accepted limitations (exact eight tools retained):** no MCP cart item removal or
   quantity reduction, no cart-clearing/restaurant switch while active, no MCP latest-order
   discovery in a fresh conversation, and no profile edits after onboarding.
@@ -212,9 +239,9 @@ flowchart LR
   `GET /api/genie/conversations/{id}`, `GET .../{id}/messages`, `GET .../{id}/events`.
   Existing `/api/v1/auth/*`, `/api/eval/token`, commerce, orders, and `/mcp` routes remain
   unchanged (route handlers now call the shared `accounts` service).
-- **Migration:** `0005` adds the four Genie tables; only guarded local
-  `twiggy_genie_test` was upgraded/downgraded/re-upgraded for verification. SSE, approval
-  persistence/execution, frontend, and deployment remain later phase work.
+- **Migration:** `0005` adds the four Phase 2 Genie tables; `0006` adds durable turns,
+  tool execution records, and pending approvals. Only guarded local `twiggy_genie_test`
+  was migrated. Revision `0006` was applied and downgrade/re-upgrade verified.
 
 ### Existing REST architecture (Stages 1–4)
 

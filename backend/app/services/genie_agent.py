@@ -13,6 +13,8 @@ included in state, prompts, messages, events, logs, or return values.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import uuid
 from collections.abc import Callable
@@ -32,6 +34,7 @@ from backend.app.agents.graph import (
     AgentGraphDependencies,
     build_agent_graph,
 )
+from backend.app.agents.policies import sanitize_tool_payload
 from backend.app.agents.providers import ChatModel, ModelError, get_model_provider
 from backend.app.agents.state import (
     AgentLimits,
@@ -40,6 +43,7 @@ from backend.app.agents.state import (
     ToolTrace,
 )
 from backend.app.core.config import settings
+from backend.app.services.genie_approvals import capture_preview
 from backend.app.services.genie_conversations import (
     ConversationNotFoundError,
     InvalidEventError,
@@ -53,6 +57,7 @@ from backend.app.services.genie_sessions import (
     authenticate_genie_session,
     decrypt_session_token,
 )
+from backend.app.services.genie_turns import begin_tool_execution, finish_tool_execution
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +140,8 @@ async def run_genie_turn(
     model: ChatModel | None = None,
     limits: AgentLimits | None = None,
     gateway_factory: Callable[..., McpToolGateway] | None = None,
+    turn_id: uuid.UUID | None = None,
+    event_callback: Callable[[str, dict[str, Any]], None] | None = None,
     now: datetime | None = None,
 ) -> GenieTurnResult:
     """Execute one Genie turn for the authenticated session and conversation."""
@@ -207,6 +214,112 @@ async def run_genie_turn(
                 gateway=gateway,
                 tools_by_name=gateway.tools,
             )
+            if turn_id is not None:
+
+                def tool_call_key(call) -> str:
+                    canonical = json.dumps(
+                        {"name": call.name, "arguments": call.arguments},
+                        sort_keys=True,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+                def before_tool_call(call) -> None:
+                    key = tool_call_key(call)
+                    begin_tool_execution(db, turn_id=turn_id, call_key=key, tool_name=call.name)
+                    if event_callback is not None:
+                        event_callback(
+                            "tool_call_started",
+                            {"turn_id": str(turn_id), "tool": call.name},
+                        )
+
+                def after_tool_call(call, outcome, error):
+                    key = tool_call_key(call)
+                    if error is not None:
+                        unknown = bool(getattr(error, "outcome_unknown", True))
+                        code = getattr(error, "code", "MCP_UNAVAILABLE")
+                        finish_tool_execution(
+                            db,
+                            turn_id=turn_id,
+                            call_key=key,
+                            status="OUTCOME_UNKNOWN" if unknown else "FAILED",
+                            error_code=code,
+                        )
+                        if event_callback is not None:
+                            event_callback(
+                                "tool_call_failed",
+                                {
+                                    "turn_id": str(turn_id),
+                                    "tool": call.name,
+                                    "code": code,
+                                    "outcome_unknown": unknown,
+                                },
+                            )
+                        return outcome
+                    safe_result = sanitize_tool_payload(
+                        outcome.structured_content or {}, tool_name=call.name
+                    )
+                    if call.name == "preview_order" and outcome.ok:
+                        safe_result = capture_preview(
+                            db,
+                            user_id=user_id,
+                            conversation_id=conversation_id,
+                            turn_id=turn_id,
+                            structured_content=outcome.structured_content or {},
+                            now=now,
+                        )
+                        outcome = outcome.model_copy(update={"structured_content": safe_result})
+                        if event_callback is not None:
+                            event_callback(
+                                "order_preview",
+                                {"turn_id": str(turn_id), "preview": safe_result},
+                            )
+                            event_callback(
+                                "approval_required",
+                                {
+                                    "turn_id": str(turn_id),
+                                    "pending_order_id": safe_result["pending_order_id"],
+                                    "total_paise": safe_result["total_paise"],
+                                    "high_value_acknowledgement_required": bool(
+                                        safe_result["requires_high_value_confirmation"]
+                                    ),
+                                },
+                            )
+                    status = "SUCCEEDED" if outcome.ok else "FAILED"
+                    finish_tool_execution(
+                        db,
+                        turn_id=turn_id,
+                        call_key=key,
+                        status=status,
+                        safe_result=safe_result if isinstance(safe_result, dict) else None,
+                        error_code=outcome.error_code,
+                    )
+                    if event_callback is not None:
+                        event_callback(
+                            "tool_call_completed" if outcome.ok else "tool_call_failed",
+                            {
+                                "turn_id": str(turn_id),
+                                "tool": call.name,
+                                "ok": bool(outcome.ok),
+                                "code": outcome.error_code,
+                            },
+                        )
+                        if call.name == "add_to_cart" and outcome.ok:
+                            event_callback(
+                                "cart_updated",
+                                {
+                                    "turn_id": str(turn_id),
+                                    "cart_id": safe_result.get("cart_id"),
+                                    "item_count": safe_result.get("item_count"),
+                                    "total_paise": safe_result.get("total_paise"),
+                                },
+                            )
+                    return outcome
+
+                deps.before_tool_call = before_tool_call
+                deps.after_tool_call = after_tool_call
+                deps.on_event = event_callback
             graph = build_agent_graph(deps)
             initial = build_initial_state(
                 conversation_id=conversation_id,

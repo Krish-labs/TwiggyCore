@@ -55,8 +55,23 @@ class GenieTurnResponse(BaseModel):
 
     conversation_id: str
     message: str
-    status: Literal["completed", "approval_required", "error"]
+    status: Literal["completed", "approval_required", "error", "in_progress"]
     error_code: str | None = None
+    turn_id: str | None = None
+
+
+class GeniePendingOrderResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    summary: dict[str, Any]
+    total_paise: int
+    currency: Literal["INR"] = "INR"
+    expires_at: datetime
+    status: str
+    approval_required: bool
+    high_value_acknowledgement_required: bool
+    order_id: str | None = None
 
 
 class GenieConversationResponse(BaseModel):

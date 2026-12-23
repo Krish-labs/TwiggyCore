@@ -1,0 +1,742 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from backend.app.agents.providers import ModelTurn, OpenAICompatibleModel, ScriptedModel
+from backend.app.agents.state import AgentToolCall
+from backend.app.core.config import settings
+from backend.app.models import GeniePendingOrder, GenieToolExecution
+from backend.app.services.genie_approvals import (
+    PendingOrderConflict,
+    PendingOrderNotFound,
+    acknowledge_high_value,
+    approve_pending_order,
+    capture_preview,
+    get_pending_order,
+    reject_pending_order,
+)
+from backend.app.services.genie_conversations import create_conversation, list_events
+from backend.app.services.genie_crypto import get_token_cipher
+from backend.app.services.genie_mcp_client import MCPClientError, McpToolGateway, ToolCallOutcome
+from backend.app.services.genie_turns import (
+    TurnConflictError,
+    begin_tool_execution,
+    create_or_get_turn,
+    finish_tool_execution,
+    finish_turn,
+    recover_interrupted_turn,
+)
+from backend.tests.commerce_helpers import add_dish, add_restaurant, add_user
+from backend.tests.mcp_helpers import mcp_http_server
+
+
+class PlacementGateway:
+    def __init__(self, *, mcp_url, bearer_token, timeout_seconds, outcome=None):
+        self.outcome = outcome or ToolCallOutcome(
+            tool="place_order",
+            ok=True,
+            is_error=False,
+            structured_content={"id": str(uuid.uuid4()), "status": "PLACED"},
+        )
+        self.calls = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return None
+
+    async def call_tool(self, name, arguments):
+        self.calls.append((name, arguments))
+        return self.outcome
+
+
+def preview_payload(total_paise: int, *, confirmation="raw-confirmation-must-not-leak"):
+    now = datetime.now(UTC)
+    return {
+        "confirmation_id": confirmation,
+        "cart_id": "cart-1",
+        "expires_at": (now + timedelta(minutes=15)).isoformat(),
+        "expires_in_seconds": 900,
+        "delivery": {
+            "city": "Pune",
+            "address": "private address",
+            "latitude": 18.5,
+            "longitude": 73.8,
+        },
+        "restaurant": {"id": "R1", "name": "Cafe"},
+        "items": [
+            {
+                "dish_id": "D1",
+                "name": "Dish",
+                "quantity": 1,
+                "unit_price_paise": total_paise,
+                "line_total_paise": total_paise,
+            }
+        ],
+        "item_count": 1,
+        "subtotal_paise": total_paise,
+        "total_paise": total_paise,
+        "eta_minutes": 20,
+    }
+
+
+def create_pending(db, user_id, conversation_id, turn_id, total_paise):
+    result = capture_preview(
+        db,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        turn_id=turn_id,
+        structured_content=preview_payload(total_paise),
+    )
+    assert "raw-confirmation-must-not-leak" not in str(result)
+    return uuid.UUID(result["pending_order_id"]), result
+
+
+def test_turn_idempotency_replays_same_turn_and_rejects_changed_request(session):
+    user = add_user(session)
+    conversation = create_conversation(session, user_id=user.user_id)
+    turn, created = create_or_get_turn(
+        session,
+        user_id=user.user_id,
+        conversation_id=conversation.id,
+        idempotency_key="same-request",
+        user_message="show menu",
+    )
+    duplicate, created_again = create_or_get_turn(
+        session,
+        user_id=user.user_id,
+        conversation_id=conversation.id,
+        idempotency_key="same-request",
+        user_message="show menu",
+    )
+    assert created and not created_again and duplicate.id == turn.id
+    with pytest.raises(TurnConflictError):
+        create_or_get_turn(
+            session,
+            user_id=user.user_id,
+            conversation_id=conversation.id,
+            idempotency_key="same-request",
+            user_message="add something",
+        )
+
+
+def test_tool_intent_is_durable_and_safe_outcome_contains_no_arguments(session):
+    user = add_user(session)
+    conversation = create_conversation(session, user_id=user.user_id)
+    turn, _ = create_or_get_turn(
+        session,
+        user_id=user.user_id,
+        conversation_id=conversation.id,
+        idempotency_key="tool-record",
+        user_message="add dish",
+    )
+    call = begin_tool_execution(
+        session, turn_id=turn.id, call_key="a" * 64, tool_name="add_to_cart"
+    )
+    finish_tool_execution(
+        session,
+        turn_id=turn.id,
+        call_key="a" * 64,
+        status="SUCCEEDED",
+        safe_result={"ok": True},
+    )
+    session.refresh(call)
+    assert call.status == "SUCCEEDED"
+    assert call.safe_result == {"ok": True}
+
+
+def test_preview_confirmation_is_encrypted_and_summary_is_safe(session, monkeypatch):
+    monkeypatch.setattr(
+        settings, "genie_token_encryption_key", base64.b64encode(b"a" * 32).decode()
+    )
+    user = add_user(session)
+    conversation = create_conversation(session, user_id=user.user_id)
+    turn, _ = create_or_get_turn(
+        session,
+        user_id=user.user_id,
+        conversation_id=conversation.id,
+        idempotency_key="preview",
+        user_message="preview cart",
+    )
+    pending_id, safe = create_pending(session, user.user_id, conversation.id, turn.id, 199_900)
+    row = session.get(GeniePendingOrder, pending_id)
+    assert row is not None
+    assert row.confirmation_ciphertext != b"raw-confirmation-must-not-leak"
+    assert b"raw-confirmation-must-not-leak" not in row.confirmation_ciphertext
+    assert "address" not in safe
+    assert "raw-confirmation-must-not-leak" not in str(row.preview_summary)
+    confirmation = get_token_cipher().decrypt(
+        row.confirmation_nonce,
+        row.confirmation_ciphertext,
+        aad=f"genie-pending-order:{row.id}:{row.user_id}:{row.conversation_id}".encode(),
+    )
+    assert confirmation == "raw-confirmation-must-not-leak"
+
+
+@pytest.mark.parametrize("total", [199_900, 200_000])
+def test_low_value_explicit_approval_places_once(session, monkeypatch, total):
+    monkeypatch.setattr(
+        settings, "genie_token_encryption_key", base64.b64encode(b"b" * 32).decode()
+    )
+    user = add_user(session)
+    conversation = create_conversation(session, user_id=user.user_id)
+    turn, _ = create_or_get_turn(
+        session,
+        user_id=user.user_id,
+        conversation_id=conversation.id,
+        idempotency_key=f"low-{total}",
+        user_message="preview cart",
+    )
+    pending_id, _ = create_pending(session, user.user_id, conversation.id, turn.id, total)
+    gateway = PlacementGateway(mcp_url="http://mcp", bearer_token="secret", timeout_seconds=5)
+    result = asyncio.run(
+        approve_pending_order(
+            session,
+            user_id=user.user_id,
+            pending_order_id=pending_id,
+            bearer_token="secret",
+            gateway_factory=lambda **kwargs: gateway,
+        )
+    )
+    assert result["status"] == "PLACED"
+    assert len(gateway.calls) == 1
+    assert gateway.calls[0][0] == "place_order"
+    assert gateway.calls[0][1]["acknowledge_high_value"] is False
+    replay = asyncio.run(
+        approve_pending_order(
+            session,
+            user_id=user.user_id,
+            pending_order_id=pending_id,
+            bearer_token="secret",
+            gateway_factory=lambda **kwargs: gateway,
+        )
+    )
+    assert replay["status"] == "PLACED"
+    assert len(gateway.calls) == 1
+
+
+def test_high_value_requires_separate_acknowledgement(session, monkeypatch):
+    monkeypatch.setattr(
+        settings, "genie_token_encryption_key", base64.b64encode(b"c" * 32).decode()
+    )
+    user = add_user(session)
+    conversation = create_conversation(session, user_id=user.user_id)
+    turn, _ = create_or_get_turn(
+        session,
+        user_id=user.user_id,
+        conversation_id=conversation.id,
+        idempotency_key="high-value",
+        user_message="preview cart",
+    )
+    pending_id, _ = create_pending(session, user.user_id, conversation.id, turn.id, 200_100)
+    with pytest.raises(PendingOrderConflict):
+        asyncio.run(
+            acknowledge_high_value(
+                session,
+                user_id=user.user_id,
+                pending_order_id=pending_id,
+                bearer_token="secret",
+                gateway_factory=lambda **kwargs: PlacementGateway(**kwargs),
+            )
+        )
+    gateway = PlacementGateway(mcp_url="http://mcp", bearer_token="secret", timeout_seconds=5)
+    approval = asyncio.run(
+        approve_pending_order(
+            session,
+            user_id=user.user_id,
+            pending_order_id=pending_id,
+            bearer_token="secret",
+            gateway_factory=lambda **kwargs: gateway,
+        )
+    )
+    assert approval["status"] == "AWAITING_HIGH_VALUE_ACK"
+    assert gateway.calls == []
+    placed = asyncio.run(
+        acknowledge_high_value(
+            session,
+            user_id=user.user_id,
+            pending_order_id=pending_id,
+            bearer_token="secret",
+            gateway_factory=lambda **kwargs: gateway,
+        )
+    )
+    assert placed["status"] == "PLACED"
+    assert gateway.calls[0][1]["acknowledge_high_value"] is True
+
+
+def test_rejection_and_cross_user_access_fail_closed(session, monkeypatch):
+    monkeypatch.setattr(
+        settings, "genie_token_encryption_key", base64.b64encode(b"d" * 32).decode()
+    )
+    owner = add_user(session)
+    other = add_user(session)
+    conversation = create_conversation(session, user_id=owner.user_id)
+    turn, _ = create_or_get_turn(
+        session,
+        user_id=owner.user_id,
+        conversation_id=conversation.id,
+        idempotency_key="reject",
+        user_message="preview cart",
+    )
+    pending_id, _ = create_pending(session, owner.user_id, conversation.id, turn.id, 100_000)
+    with pytest.raises(PendingOrderNotFound):
+        get_pending_order(session, user_id=other.user_id, pending_order_id=pending_id)
+    rejected = reject_pending_order(session, user_id=owner.user_id, pending_order_id=pending_id)
+    assert rejected["status"] == "REJECTED"
+    with pytest.raises(PendingOrderConflict):
+        asyncio.run(
+            approve_pending_order(
+                session,
+                user_id=owner.user_id,
+                pending_order_id=pending_id,
+                bearer_token="unused",
+            )
+        )
+
+
+def test_turn_completion_is_idempotent(session):
+    user = add_user(session)
+    conversation = create_conversation(session, user_id=user.user_id)
+    turn, _ = create_or_get_turn(
+        session,
+        user_id=user.user_id,
+        conversation_id=conversation.id,
+        idempotency_key="finish",
+        user_message="hello",
+    )
+    finish_turn(session, turn.id, status="COMPLETED", result={"message": "ok"})
+    finish_turn(session, turn.id, status="FAILED", result={"message": "bad"})
+    session.refresh(turn)
+    assert turn.status == "COMPLETED"
+    assert turn.result == {"message": "ok"}
+
+
+def test_stale_turn_marks_mutation_unknown_and_persists_safe_error(session):
+    user = add_user(session)
+    conversation = create_conversation(session, user_id=user.user_id)
+    turn, _ = create_or_get_turn(
+        session,
+        user_id=user.user_id,
+        conversation_id=conversation.id,
+        idempotency_key="stale-mutation",
+        user_message="add item",
+    )
+    begin_tool_execution(session, turn_id=turn.id, call_key="b" * 64, tool_name="add_to_cart")
+    turn.updated_at = datetime.now(UTC) - timedelta(minutes=11)
+    session.commit()
+    assert recover_interrupted_turn(session, turn)
+    session.refresh(turn)
+    execution = session.scalar(
+        select(GenieToolExecution).where(GenieToolExecution.turn_id == turn.id)
+    )
+    events = list_events(session, user_id=user.user_id, conversation_id=conversation.id)
+    assert turn.status == "OUTCOME_UNKNOWN"
+    assert execution.status == "OUTCOME_UNKNOWN"
+    assert events[-1].event_type == "error"
+    assert events[-1].payload["code"] == "OUTCOME_UNKNOWN"
+
+
+def test_sse_stream_persists_deltas_and_idempotent_retry_does_not_rerun(
+    client, session, monkeypatch
+):
+    from backend.app.services import genie_agent
+    from backend.tests.test_genie_agent import tool_defs
+
+    monkeypatch.setattr(
+        settings, "genie_token_encryption_key", base64.b64encode(b"e" * 32).decode()
+    )
+    monkeypatch.setattr(settings, "genie_cookie_secure", False)
+    monkeypatch.setattr(settings, "genie_allowed_origins", "http://testserver")
+    calls = []
+
+    class EmptyGateway:
+        tools = tool_defs()
+
+        def __init__(self, **_kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def call_tool(self, name, arguments):
+            assert name == "preview_order"
+            assert arguments == {}
+            return ToolCallOutcome(
+                tool=name,
+                ok=True,
+                is_error=False,
+                structured_content=preview_payload(
+                    12_500, confirmation="raw-confirmation-must-not-leak"
+                ),
+            )
+
+    def make_model():
+        calls.append("model")
+        return ScriptedModel(
+            [
+                ModelTurn(
+                    tool_calls=[AgentToolCall(id="preview-1", name="preview_order", arguments={})]
+                ),
+                ModelTurn(content="Hello world"),
+            ],
+            stream_chunks=["Hello ", "world"],
+        )
+
+    monkeypatch.setattr(genie_agent, "get_model_provider", make_model)
+    monkeypatch.setattr(genie_agent, "McpToolGateway", EmptyGateway)
+    session_response = client.post(
+        "/api/genie/session/demo",
+        json={"diet": "veg", "allergens": [], "city": "Pune", "budget": 500},
+        headers={"Origin": "http://testserver", "X-Genie-Request": "1"},
+    )
+    cookie = session_response.cookies.get("twiggy_genie_session")
+    csrf = session_response.json()["csrf_token"]
+    conversation = client.post(
+        "/api/genie/conversations",
+        json={},
+        headers={"Origin": "http://testserver", "X-Genie-CSRF": csrf},
+        cookies={"twiggy_genie_session": cookie},
+    ).json()["id"]
+    headers = {
+        "Origin": "http://testserver",
+        "X-Genie-CSRF": csrf,
+        "Idempotency-Key": "sse-turn-1",
+    }
+    response = client.post(
+        f"/api/genie/conversations/{conversation}/messages/stream",
+        json={"content": "hello"},
+        headers=headers,
+        cookies={"twiggy_genie_session": cookie},
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["cache-control"] == "no-cache, no-transform"
+    assert "event: assistant_delta" in response.text
+    assert '"delta":"Hello "' in response.text
+    assert '"delta":"world"' in response.text
+    assert "event: assistant_completed" in response.text
+    assert "event: order_preview" in response.text
+    assert "event: approval_required" in response.text
+    assert "raw-confirmation-must-not-leak" not in response.text
+    event_ids = [
+        line.split(":", 1)[1].strip()
+        for line in response.text.splitlines()
+        if line.startswith("id:")
+    ]
+    assert len(event_ids) == len(set(event_ids))
+    sequences = [int(event_id.rsplit(":", 1)[1]) for event_id in event_ids]
+    assert sequences == sorted(sequences)
+
+    pending_rows = session.scalars(select(GeniePendingOrder)).all()
+    assert len(pending_rows) == 1
+    assert b"raw-confirmation-must-not-leak" not in pending_rows[0].confirmation_ciphertext
+    assert "raw-confirmation-must-not-leak" not in str(pending_rows[0].preview_summary)
+
+    replay = client.post(
+        f"/api/genie/conversations/{conversation}/messages/stream",
+        json={"content": "hello"},
+        headers=headers,
+        cookies={"twiggy_genie_session": cookie},
+    )
+    assert replay.status_code == 200
+    assert "Hello world" in replay.text
+    assert calls == ["model"]
+    resumed = client.post(
+        f"/api/genie/conversations/{conversation}/messages/stream",
+        json={"content": "hello"},
+        headers={**headers, "Last-Event-ID": event_ids[-1]},
+        cookies={"twiggy_genie_session": cookie},
+    )
+    assert resumed.status_code == 200
+    assert resumed.text == ""
+    assert calls == ["model"]
+
+
+def test_browser_approval_requires_csrf_and_separate_high_value_ack(client, session, monkeypatch):
+    from backend.app.services import genie_approvals
+
+    monkeypatch.setattr(
+        settings, "genie_token_encryption_key", base64.b64encode(b"f" * 32).decode()
+    )
+    monkeypatch.setattr(settings, "genie_cookie_secure", False)
+    monkeypatch.setattr(settings, "genie_allowed_origins", "http://testserver")
+    created_gateways = []
+
+    def gateway_factory(**kwargs):
+        gateway = PlacementGateway(**kwargs)
+        created_gateways.append(gateway)
+        return gateway
+
+    monkeypatch.setattr(genie_approvals, "McpToolGateway", gateway_factory)
+    session_response = client.post(
+        "/api/genie/session/demo",
+        json={"diet": "veg", "allergens": [], "city": "Pune", "budget": 500},
+        headers={"Origin": "http://testserver", "X-Genie-Request": "1"},
+    )
+    cookie = session_response.cookies.get("twiggy_genie_session")
+    csrf = session_response.json()["csrf_token"]
+    user_id = uuid.UUID(session_response.json()["user_id"])
+    conversation_id = uuid.UUID(
+        client.post(
+            "/api/genie/conversations",
+            json={},
+            headers={"Origin": "http://testserver", "X-Genie-CSRF": csrf},
+            cookies={"twiggy_genie_session": cookie},
+        ).json()["id"]
+    )
+    turn, _ = create_or_get_turn(
+        session,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        idempotency_key="approval-turn",
+        user_message="preview cart",
+    )
+    pending_id, _ = create_pending(session, user_id, conversation_id, turn.id, 200_100)
+    path = f"/api/genie/pending-orders/{pending_id}"
+    get_denied = client.get(path, cookies={"twiggy_genie_session": cookie})
+    assert get_denied.status_code == 403
+    safe_pending = client.get(
+        path,
+        headers={"Origin": "http://testserver", "X-Genie-CSRF": csrf},
+        cookies={"twiggy_genie_session": cookie},
+    )
+    assert safe_pending.status_code == 200
+    assert safe_pending.json()["status"] == "PENDING_APPROVAL"
+    denied = client.post(
+        f"{path}/approve",
+        headers={"Origin": "http://testserver"},
+        cookies={"twiggy_genie_session": cookie},
+    )
+    assert denied.status_code == 403
+
+    headers = {"Origin": "http://testserver", "X-Genie-CSRF": csrf}
+    approval = client.post(
+        f"{path}/approve", headers=headers, cookies={"twiggy_genie_session": cookie}
+    )
+    assert approval.status_code == 200
+    assert approval.json()["status"] == "AWAITING_HIGH_VALUE_ACK"
+    assert created_gateways == []
+
+    ack = client.post(
+        f"{path}/acknowledge-high-value",
+        headers=headers,
+        cookies={"twiggy_genie_session": cookie},
+    )
+    assert ack.status_code == 200
+    assert ack.json()["status"] == "PLACED"
+    assert created_gateways[0].calls[0][1]["acknowledge_high_value"] is True
+    assert "raw-confirmation-must-not-leak" not in ack.text
+    events = client.get(
+        f"/api/genie/conversations/{conversation_id}/events",
+        headers={"Origin": "http://testserver"},
+        cookies={"twiggy_genie_session": cookie},
+    )
+    assert events.status_code == 200
+    assert [event["event_type"] for event in events.json()] == [
+        "high_value_ack_required",
+        "order_placed",
+    ]
+
+
+def test_openai_compatible_provider_emits_actual_sse_content_deltas():
+    captured = {}
+
+    def respond(request):
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            200,
+            content=(
+                'data: {"choices":[{"delta":{"content":"Live "}}]}\n\n'
+                'data: {"choices":[{"delta":{"content":"tokens"}}]}\n\n'
+                "data: [DONE]\n\n"
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    model = OpenAICompatibleModel(
+        base_url="https://provider.test/v1",
+        api_key="local-test-key",
+        model_name="test-model",
+        transport=httpx.MockTransport(respond),
+    )
+
+    async def collect():
+        deltas = []
+        final = None
+        async for event in model.generate_stream(messages=[], tools=[]):
+            if event.delta:
+                deltas.append(event.delta)
+            if event.turn:
+                final = event.turn
+        return deltas, final
+
+    deltas, final = asyncio.run(collect())
+    assert deltas == ["Live ", "tokens"]
+    assert final.content == "Live tokens"
+    assert captured["body"]["stream"] is True
+
+
+def test_expired_preview_is_terminal_and_encrypted_confirmation_is_unusable(session, monkeypatch):
+    monkeypatch.setattr(
+        settings, "genie_token_encryption_key", base64.b64encode(b"h" * 32).decode()
+    )
+    user = add_user(session)
+    conversation = create_conversation(session, user_id=user.user_id)
+    turn, _ = create_or_get_turn(
+        session,
+        user_id=user.user_id,
+        conversation_id=conversation.id,
+        idempotency_key="expired-preview",
+        user_message="preview cart",
+    )
+    pending_id, _ = create_pending(session, user.user_id, conversation.id, turn.id, 100_000)
+    row = session.get(GeniePendingOrder, pending_id)
+    row.created_at = datetime.now(UTC) - timedelta(hours=1)
+    row.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+    session.commit()
+    with pytest.raises(PendingOrderConflict):
+        reject_pending_order(session, user_id=user.user_id, pending_order_id=pending_id)
+    session.refresh(row)
+    assert row.status == "EXPIRED"
+
+    row.status = "PENDING_APPROVAL"
+    row.expires_at = datetime.now(UTC) + timedelta(minutes=10)
+    row.confirmation_ciphertext = b"tampered"
+    session.commit()
+    gateway_calls = []
+
+    def gateway_factory(**kwargs):
+        gateway_calls.append(kwargs)
+        return PlacementGateway(**kwargs)
+
+    monkeypatch.setattr(
+        settings, "genie_token_encryption_key", base64.b64encode(b"i" * 32).decode()
+    )
+    with pytest.raises(PendingOrderConflict):
+        asyncio.run(
+            approve_pending_order(
+                session,
+                user_id=user.user_id,
+                pending_order_id=pending_id,
+                bearer_token="secret",
+                gateway_factory=gateway_factory,
+            )
+        )
+    assert gateway_calls == []
+    session.refresh(row)
+    assert row.status == "FAILED"
+    assert row.last_error_code == "CONFIRMATION_DECRYPTION_FAILED"
+
+
+def test_ambiguous_placement_is_recorded_and_never_retried(session, monkeypatch):
+    monkeypatch.setattr(
+        settings, "genie_token_encryption_key", base64.b64encode(b"j" * 32).decode()
+    )
+    user = add_user(session)
+    conversation = create_conversation(session, user_id=user.user_id)
+    turn, _ = create_or_get_turn(
+        session,
+        user_id=user.user_id,
+        conversation_id=conversation.id,
+        idempotency_key="unknown-place",
+        user_message="preview cart",
+    )
+    pending_id, _ = create_pending(session, user.user_id, conversation.id, turn.id, 100_000)
+    calls = []
+
+    class UnknownGateway(PlacementGateway):
+        async def call_tool(self, name, arguments):
+            calls.append((name, arguments))
+            raise MCPClientError(code="MCP_UNAVAILABLE", outcome_unknown=True)
+
+    with pytest.raises(PendingOrderConflict):
+        asyncio.run(
+            approve_pending_order(
+                session,
+                user_id=user.user_id,
+                pending_order_id=pending_id,
+                bearer_token="secret",
+                gateway_factory=lambda **kwargs: UnknownGateway(**kwargs),
+            )
+        )
+    row = session.get(GeniePendingOrder, pending_id)
+    assert row.status == "OUTCOME_UNKNOWN"
+    execution = session.scalar(
+        select(GenieToolExecution).where(GenieToolExecution.turn_id == turn.id)
+    )
+    assert execution.status == "OUTCOME_UNKNOWN"
+    with pytest.raises(PendingOrderConflict):
+        asyncio.run(
+            approve_pending_order(
+                session,
+                user_id=user.user_id,
+                pending_order_id=pending_id,
+                bearer_token="secret",
+                gateway_factory=lambda **kwargs: UnknownGateway(**kwargs),
+            )
+        )
+    assert len(calls) == 1
+
+
+def test_official_mcp_preview_capture_and_approved_placement(engine, session, monkeypatch):
+    from sqlalchemy import func
+    from sqlalchemy.orm import sessionmaker
+
+    from backend.app.models import Order
+    from backend.app.services.carts import add_cart_item
+
+    monkeypatch.setattr(
+        settings, "genie_token_encryption_key", base64.b64encode(b"l" * 32).decode()
+    )
+    user = add_user(session, city="Bengaluru", diet="veg", budget_paise=500_000)
+    add_restaurant(session, "R_PHASE4", city="Bengaluru", is_open=True)
+    add_dish(session, "D_PHASE4", "R_PHASE4", veg_type="veg", price_paise=12_500)
+    add_cart_item(session, user.user_id, "D_PHASE4", quantity=1)
+    conversation = create_conversation(session, user_id=user.user_id)
+    turn, _ = create_or_get_turn(
+        session,
+        user_id=user.user_id,
+        conversation_id=conversation.id,
+        idempotency_key="real-mcp-approval",
+        user_message="preview then approve",
+    )
+    with mcp_http_server(sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)) as url:
+
+        async def preview():
+            async with McpToolGateway(mcp_url=f"{url}/mcp", bearer_token=user.token) as gateway:
+                return await gateway.call_tool("preview_order", {})
+
+        outcome = asyncio.run(preview())
+        assert outcome.ok
+        pending = capture_preview(
+            session,
+            user_id=user.user_id,
+            conversation_id=conversation.id,
+            turn_id=turn.id,
+            structured_content=outcome.structured_content,
+        )
+        assert pending["total_paise"] == 12_500
+        pending_id = uuid.UUID(pending["pending_order_id"])
+        result = asyncio.run(
+            approve_pending_order(
+                session,
+                user_id=user.user_id,
+                pending_order_id=pending_id,
+                bearer_token=user.token,
+                mcp_url=f"{url}/mcp",
+            )
+        )
+    assert result["status"] == "PLACED"
+    assert session.scalar(select(func.count()).select_from(Order)) == 1
