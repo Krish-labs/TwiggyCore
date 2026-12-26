@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from datetime import UTC, datetime
@@ -13,6 +14,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from backend.app.agents.providers import ModelError
 from backend.app.api.genie_security import (
     clear_session_cookie,
     get_genie_session,
@@ -53,7 +55,10 @@ from backend.app.services.genie_approvals import (
     PendingOrderNotFound,
     acknowledge_high_value,
     approve_pending_order,
+    begin_approval_audit,
+    finish_approval_audit,
     get_pending_order,
+    reconcile_pending_order_audit,
     reject_pending_order,
     safe_pending_order,
 )
@@ -67,6 +72,7 @@ from backend.app.services.genie_conversations import (
     list_messages,
 )
 from backend.app.services.genie_crypto import GenieCryptoError, get_token_cipher
+from backend.app.services.genie_mcp_client import MCPClientError, McpToolGateway
 from backend.app.services.genie_sessions import (
     authenticate_genie_session,
     create_genie_session,
@@ -80,11 +86,73 @@ from backend.app.services.genie_turns import (
     TurnConflictError,
     create_or_get_turn,
     finish_turn,
+    get_existing_turn,
     recover_interrupted_turn,
 )
 from backend.app.services.profiles import validate_allergen_records
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
+
+
+@router.get("/api/genie/cart")
+async def refresh_genie_cart(
+    request: Request,
+    session: GenieSession = Depends(require_genie_csrf_read_session),
+    db: Session = Depends(get_db),
+):
+    """Read authoritative cart state directly through the official MCP client."""
+    token = _mcp_token_for_session(db, request, session)
+    try:
+        async with McpToolGateway(
+            mcp_url=settings.genie_mcp_url or "",
+            bearer_token=token,
+            timeout_seconds=settings.genie_mcp_timeout_seconds,
+        ) as gateway:
+            outcome = await gateway.call_tool("view_cart", {})
+    except MCPClientError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": exc.code,
+                "message": "Could not verify the cart with the ordering service.",
+            },
+        ) from None
+    if not outcome.ok or not isinstance(outcome.structured_content, dict):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": outcome.error_code or "MCP_UNAVAILABLE",
+                "message": "Could not verify the cart with the ordering service.",
+            },
+        )
+    return outcome.structured_content
+
+
+def _preflight_turn_provider(db, *, user_id, conversation_id, idempotency_key, content):
+    """Check local provider configuration before creating any user turn data.
+
+    Existing keys bypass readiness so completed/in-flight requests remain replayable.
+    No provider network request is made here.
+    """
+    existing = get_existing_turn(
+        db,
+        user_id=user_id,
+        conversation_id=conversation_id,
+        idempotency_key=idempotency_key,
+        user_message=content,
+    )
+    if existing is not None:
+        return existing, None
+    try:
+        from backend.app.services.genie_agent import get_model_provider
+
+        return None, get_model_provider()
+    except ModelError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": exc.code, "message": exc.safe_message},
+        ) from None
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -316,12 +384,24 @@ async def create_genie_turn(
         raise HTTPException(400, "Idempotency-Key is required")
     key = idempotency_key
     try:
-        turn, created = create_or_get_turn(
+        get_conversation(db, user_id=session.user_id, conversation_id=conversation_id)
+        existing, model = _preflight_turn_provider(
             db,
             user_id=session.user_id,
             conversation_id=conversation_id,
             idempotency_key=key,
-            user_message=payload.content,
+            content=payload.content,
+        )
+        turn, created = (
+            (existing, False)
+            if existing is not None
+            else create_or_get_turn(
+                db,
+                user_id=session.user_id,
+                conversation_id=conversation_id,
+                idempotency_key=key,
+                user_message=payload.content,
+            )
         )
         if not created:
             recover_interrupted_turn(db, turn)
@@ -347,6 +427,7 @@ async def create_genie_turn(
             conversation_id=conversation_id,
             user_message=payload.content,
             turn_id=turn.id,
+            model=model,
         )
         body = {
             "conversation_id": result.conversation_id,
@@ -409,6 +490,199 @@ def _record_pending_order_error(db: Session, user_id: uuid.UUID, pending_order_i
         )
 
 
+def _approval_audit_outcome(row, *, previous_status: str, action: str):
+    status = row.status if row is not None else None
+    if status == "OUTCOME_UNKNOWN" or status == "PLACING":
+        return "OUTCOME_UNKNOWN"
+    if status == "EXPIRED":
+        return "EXPIRED"
+    if status == "FAILED":
+        return "PLACEMENT_FAILED"
+    if status == "PLACED":
+        return "DUPLICATE" if previous_status == "PLACED" else "PLACED"
+    if status == "REJECTED":
+        return "REJECTED"
+    if status == "AWAITING_HIGH_VALUE_ACK" and action == "APPROVE":
+        return "DUPLICATE" if previous_status == status else "ACKNOWLEDGEMENT_REQUIRED"
+    if status == previous_status and status == "READY_TO_PLACE":
+        return "DUPLICATE"
+    if (
+        status is None
+        and action in {"APPROVE", "HIGH_VALUE_ACK"}
+        and previous_status
+        in {
+            "PENDING_APPROVAL",
+            "AWAITING_HIGH_VALUE_ACK",
+            "READY_TO_PLACE",
+            "PLACING",
+        }
+    ):
+        return "OUTCOME_UNKNOWN"
+    return "ACTION_FAILED"
+
+
+def _finish_approval_audit_safely(
+    db: Session, *, audit_id: uuid.UUID, request_id: uuid.UUID, action: str, outcome: str
+) -> bool:
+    for attempt in (1, 2):
+        try:
+            finish_approval_audit(db, audit_id=audit_id, outcome=outcome)
+        except Exception as exc:
+            try:
+                db.rollback()
+            except Exception as rollback_exc:
+                logger.error(
+                    "Genie approval audit rollback failed request_id=%s action=%s",
+                    str(request_id),
+                    action,
+                    extra={
+                        "request_id": str(request_id),
+                        "action": action,
+                        "error_type": type(rollback_exc).__name__,
+                    },
+                )
+            logger.warning(
+                "Genie approval audit finalization failed request_id=%s action=%s outcome=%s",
+                str(request_id),
+                action,
+                outcome,
+                extra={
+                    "request_id": str(request_id),
+                    "action": action,
+                    "outcome": outcome,
+                    "finalization_attempt": attempt,
+                    "error_type": type(exc).__name__,
+                },
+            )
+            continue
+        logger.info(
+            "Genie approval action completed request_id=%s action=%s outcome=%s",
+            str(request_id),
+            action,
+            outcome,
+            extra={
+                "request_id": str(request_id),
+                "action": action,
+                "outcome": outcome,
+                "audit_finalized": True,
+            },
+        )
+        return True
+    logger.error(
+        "Genie approval audit remains nonterminal request_id=%s action=%s outcome=%s",
+        str(request_id),
+        action,
+        outcome,
+        extra={
+            "request_id": str(request_id),
+            "action": action,
+            "outcome": outcome,
+            "audit_finalized": False,
+        },
+    )
+    return False
+
+
+def _reconcile_pending_order_audit_safely(
+    db: Session, *, user_id: uuid.UUID, pending_order_id: uuid.UUID
+) -> None:
+    """Reconcile interrupted approval audits from authoritative pending state."""
+    try:
+        reconcile_pending_order_audit(db, user_id=user_id, pending_order_id=pending_order_id)
+    except Exception as exc:
+        logger.warning(
+            "Genie approval audit reconciliation failed request_id=reconcile action=RECONCILE",
+            extra={"request_id": "reconcile", "error_type": type(exc).__name__},
+        )
+
+
+def _inspect_pending_after_approval_error(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    pending_order_id: uuid.UUID,
+    request_id: uuid.UUID,
+    action: str,
+):
+    try:
+        db.rollback()
+        _reconcile_pending_order_audit_safely(
+            db, user_id=user_id, pending_order_id=pending_order_id
+        )
+        return get_pending_order(db, user_id=user_id, pending_order_id=pending_order_id)
+    except PendingOrderNotFound:
+        return None
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.error(
+            "Genie approval state inspection failed request_id=%s action=%s",
+            str(request_id),
+            action,
+            extra={
+                "request_id": str(request_id),
+                "action": action,
+                "error_type": type(exc).__name__,
+            },
+        )
+        return None
+
+
+def _finish_and_log_approval_error(
+    db: Session,
+    *,
+    audit_id: uuid.UUID,
+    request_id: uuid.UUID,
+    action: str,
+    before_status: str,
+    user_id: uuid.UUID,
+    pending_order_id: uuid.UUID,
+):
+    current = _inspect_pending_after_approval_error(
+        db,
+        user_id=user_id,
+        pending_order_id=pending_order_id,
+        request_id=request_id,
+        action=action,
+    )
+    outcome = _approval_audit_outcome(current, previous_status=before_status, action=action)
+    _finish_approval_audit_safely(
+        db, audit_id=audit_id, request_id=request_id, action=action, outcome=outcome
+    )
+    return current, outcome
+
+
+def _respond_to_approval_error(exc, *, row, action: str, before_status: str, request_id: uuid.UUID):
+    if row is not None and (
+        (row.status == "PLACED" and before_status != "PLACED")
+        or (action == "REJECT" and row.status == "REJECTED" and before_status != "REJECTED")
+    ):
+        return _pending_response(row)
+    if isinstance(exc, PendingOrderNotFound):
+        raise HTTPException(
+            404, "Pending order not found", headers={"X-Request-ID": str(request_id)}
+        ) from None
+    if isinstance(exc, PendingOrderConflict):
+        raise HTTPException(409, str(exc), headers={"X-Request-ID": str(request_id)}) from None
+    if isinstance(exc, HTTPException):
+        headers = dict(exc.headers or {})
+        headers["X-Request-ID"] = str(request_id)
+        raise HTTPException(exc.status_code, exc.detail, headers=headers) from None
+    if row is not None and row.status in {"OUTCOME_UNKNOWN", "PLACING"}:
+        raise HTTPException(
+            409,
+            "Order placement outcome is unknown",
+            headers={"X-Request-ID": str(request_id)},
+        ) from exc
+    raise HTTPException(
+        500,
+        "Approval could not be completed",
+        headers={"X-Request-ID": str(request_id)},
+    ) from exc
+
+
 @router.get(
     "/api/genie/pending-orders/{pending_order_id}",
     response_model=GeniePendingOrderResponse,
@@ -418,6 +692,9 @@ def get_genie_pending_order(
     session: GenieSession = Depends(require_genie_csrf_read_session),
     db: Session = Depends(get_db),
 ):
+    _reconcile_pending_order_audit_safely(
+        db, user_id=session.user_id, pending_order_id=pending_order_id
+    )
     try:
         row = get_pending_order(db, user_id=session.user_id, pending_order_id=pending_order_id)
     except PendingOrderNotFound:
@@ -432,14 +709,20 @@ def get_genie_pending_order(
 async def approve_genie_pending_order(
     pending_order_id: uuid.UUID,
     request: Request,
+    response: Response,
     session: GenieSession = Depends(require_genie_csrf_session),
     db: Session = Depends(get_db),
 ):
+    request_id = uuid.uuid4()
+    response.headers["X-Request-ID"] = str(request_id)
     try:
         before = get_pending_order(db, user_id=session.user_id, pending_order_id=pending_order_id)
     except PendingOrderNotFound:
-        raise HTTPException(404, "Pending order not found") from None
+        raise HTTPException(
+            404, "Pending order not found", headers={"X-Request-ID": str(request_id)}
+        ) from None
     before_status = before.status
+    audit = begin_approval_audit(db, row=before, action="APPROVE", request_id=request_id)
     try:
         await approve_pending_order(
             db,
@@ -447,12 +730,50 @@ async def approve_genie_pending_order(
             pending_order_id=pending_order_id,
             bearer_token=_mcp_token_for_session(db, request, session),
         )
-    except PendingOrderNotFound:
-        raise HTTPException(404, "Pending order not found") from None
-    except PendingOrderConflict as exc:
-        _record_pending_order_error(db, session.user_id, pending_order_id)
-        raise HTTPException(409, str(exc)) from None
-    row = get_pending_order(db, user_id=session.user_id, pending_order_id=pending_order_id)
+        row = get_pending_order(db, user_id=session.user_id, pending_order_id=pending_order_id)
+    except Exception as exc:
+        logger.warning(
+            "Genie approval action raised request_id=%s action=APPROVE",
+            str(request_id),
+            extra={
+                "request_id": str(request_id),
+                "action": "APPROVE",
+                "error_type": type(exc).__name__,
+            },
+        )
+        row, _ = _finish_and_log_approval_error(
+            db,
+            audit_id=audit.id,
+            request_id=request_id,
+            action="APPROVE",
+            before_status=before_status,
+            user_id=session.user_id,
+            pending_order_id=pending_order_id,
+        )
+        if isinstance(exc, PendingOrderConflict):
+            try:
+                _record_pending_order_error(db, session.user_id, pending_order_id)
+            except Exception as record_exc:
+                logger.warning(
+                    "Genie approval error event could not be recorded request_id=%s action=APPROVE",
+                    str(request_id),
+                    extra={
+                        "request_id": str(request_id),
+                        "action": "APPROVE",
+                        "error_type": type(record_exc).__name__,
+                    },
+                )
+        return _respond_to_approval_error(
+            exc,
+            row=row,
+            action="APPROVE",
+            before_status=before_status,
+            request_id=request_id,
+        )
+    outcome = _approval_audit_outcome(row, previous_status=before_status, action="APPROVE")
+    _finish_approval_audit_safely(
+        db, audit_id=audit.id, request_id=request_id, action="APPROVE", outcome=outcome
+    )
     if row.status != before_status:
         event_type = (
             "high_value_ack_required" if row.status == "AWAITING_HIGH_VALUE_ACK" else "order_placed"
@@ -479,9 +800,20 @@ async def approve_genie_pending_order(
 async def acknowledge_genie_pending_order(
     pending_order_id: uuid.UUID,
     request: Request,
+    response: Response,
     session: GenieSession = Depends(require_genie_csrf_session),
     db: Session = Depends(get_db),
 ):
+    request_id = uuid.uuid4()
+    response.headers["X-Request-ID"] = str(request_id)
+    try:
+        before = get_pending_order(db, user_id=session.user_id, pending_order_id=pending_order_id)
+    except PendingOrderNotFound:
+        raise HTTPException(
+            404, "Pending order not found", headers={"X-Request-ID": str(request_id)}
+        ) from None
+    before_status = before.status
+    audit = begin_approval_audit(db, row=before, action="HIGH_VALUE_ACK", request_id=request_id)
     try:
         await acknowledge_high_value(
             db,
@@ -489,12 +821,54 @@ async def acknowledge_genie_pending_order(
             pending_order_id=pending_order_id,
             bearer_token=_mcp_token_for_session(db, request, session),
         )
-    except PendingOrderNotFound:
-        raise HTTPException(404, "Pending order not found") from None
-    except PendingOrderConflict as exc:
-        _record_pending_order_error(db, session.user_id, pending_order_id)
-        raise HTTPException(409, str(exc)) from None
-    row = get_pending_order(db, user_id=session.user_id, pending_order_id=pending_order_id)
+        row = get_pending_order(db, user_id=session.user_id, pending_order_id=pending_order_id)
+    except Exception as exc:
+        logger.warning(
+            "Genie approval action raised request_id=%s action=HIGH_VALUE_ACK",
+            str(request_id),
+            extra={
+                "request_id": str(request_id),
+                "action": "HIGH_VALUE_ACK",
+                "error_type": type(exc).__name__,
+            },
+        )
+        row, _ = _finish_and_log_approval_error(
+            db,
+            audit_id=audit.id,
+            request_id=request_id,
+            action="HIGH_VALUE_ACK",
+            before_status=before_status,
+            user_id=session.user_id,
+            pending_order_id=pending_order_id,
+        )
+        if isinstance(exc, PendingOrderConflict):
+            try:
+                _record_pending_order_error(db, session.user_id, pending_order_id)
+            except Exception as record_exc:
+                logger.warning(
+                    "Genie ack error event could not be recorded request_id=%s",
+                    str(request_id),
+                    extra={
+                        "request_id": str(request_id),
+                        "action": "HIGH_VALUE_ACK",
+                        "error_type": type(record_exc).__name__,
+                    },
+                )
+        return _respond_to_approval_error(
+            exc,
+            row=row,
+            action="HIGH_VALUE_ACK",
+            before_status=before_status,
+            request_id=request_id,
+        )
+    outcome = _approval_audit_outcome(row, previous_status=before_status, action="HIGH_VALUE_ACK")
+    _finish_approval_audit_safely(
+        db,
+        audit_id=audit.id,
+        request_id=request_id,
+        action="HIGH_VALUE_ACK",
+        outcome=outcome,
+    )
     append_event(
         db,
         user_id=session.user_id,
@@ -516,16 +890,51 @@ async def acknowledge_genie_pending_order(
 )
 def reject_genie_pending_order(
     pending_order_id: uuid.UUID,
+    response: Response,
     session: GenieSession = Depends(require_genie_csrf_session),
     db: Session = Depends(get_db),
 ):
+    request_id = uuid.uuid4()
+    response.headers["X-Request-ID"] = str(request_id)
+    try:
+        before = get_pending_order(db, user_id=session.user_id, pending_order_id=pending_order_id)
+    except PendingOrderNotFound:
+        raise HTTPException(
+            404, "Pending order not found", headers={"X-Request-ID": str(request_id)}
+        ) from None
+    audit = begin_approval_audit(db, row=before, action="REJECT", request_id=request_id)
     try:
         reject_pending_order(db, user_id=session.user_id, pending_order_id=pending_order_id)
-    except PendingOrderNotFound:
-        raise HTTPException(404, "Pending order not found") from None
-    except PendingOrderConflict as exc:
-        raise HTTPException(409, str(exc)) from None
-    row = get_pending_order(db, user_id=session.user_id, pending_order_id=pending_order_id)
+        row = get_pending_order(db, user_id=session.user_id, pending_order_id=pending_order_id)
+    except Exception as exc:
+        logger.warning(
+            "Genie approval action raised request_id=%s action=REJECT",
+            str(request_id),
+            extra={
+                "request_id": str(request_id),
+                "action": "REJECT",
+                "error_type": type(exc).__name__,
+            },
+        )
+        row, _ = _finish_and_log_approval_error(
+            db,
+            audit_id=audit.id,
+            request_id=request_id,
+            action="REJECT",
+            before_status=before.status,
+            user_id=session.user_id,
+            pending_order_id=pending_order_id,
+        )
+        return _respond_to_approval_error(
+            exc,
+            row=row,
+            action="REJECT",
+            before_status=before.status,
+            request_id=request_id,
+        )
+    _finish_approval_audit_safely(
+        db, audit_id=audit.id, request_id=request_id, action="REJECT", outcome="REJECTED"
+    )
     append_event(
         db,
         user_id=session.user_id,
@@ -548,12 +957,24 @@ async def stream_genie_turn(
     if not idempotency_key:
         raise HTTPException(400, "Idempotency-Key is required")
     try:
-        turn, created = create_or_get_turn(
+        get_conversation(db, user_id=session.user_id, conversation_id=conversation_id)
+        existing, model = _preflight_turn_provider(
             db,
             user_id=session.user_id,
             conversation_id=conversation_id,
             idempotency_key=idempotency_key,
-            user_message=payload.content,
+            content=payload.content,
+        )
+        turn, created = (
+            (existing, False)
+            if existing is not None
+            else create_or_get_turn(
+                db,
+                user_id=session.user_id,
+                conversation_id=conversation_id,
+                idempotency_key=idempotency_key,
+                user_message=payload.content,
+            )
         )
     except TurnConflictError:
         raise HTTPException(409, "Idempotency key conflicts with a different request") from None
@@ -609,6 +1030,7 @@ async def stream_genie_turn(
                     conversation_id=conversation_id,
                     user_message=payload.content,
                     turn_id=turn.id,
+                    model=model,
                     event_callback=persist,
                 )
                 body = {
@@ -623,7 +1045,14 @@ async def stream_genie_turn(
                     status="FAILED" if result.status == "error" else "COMPLETED",
                     result=body,
                 )
-                persist("assistant_completed", {"status": result.status, "message": result.message})
+                persist(
+                    "assistant_completed",
+                    {
+                        "status": result.status,
+                        "message": result.message,
+                        "error_code": result.error_code,
+                    },
+                )
             except Exception:
                 finish_turn(
                     worker_db,
@@ -669,12 +1098,14 @@ async def stream_genie_turn(
                         after_sequence=sequence,
                         limit=100,
                     )
+                    matching_rows = []
                     for row in rows:
                         sequence = int(row.sequence)
                         if not isinstance(row.payload, dict) or row.payload.get("turn_id") != str(
                             turn.id
                         ):
                             continue
+                        matching_rows.append(row)
                         envelope = {
                             "conversation_id": str(conversation_id),
                             "turn_id": str(turn.id),
@@ -688,13 +1119,10 @@ async def stream_genie_turn(
                             f"{json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))}\n\n"
                         )
                     done = current_turn is None or current_turn.status != "RUNNING"
-                    matching_rows = [
-                        row
-                        for row in rows
-                        if isinstance(row.payload, dict)
-                        and row.payload.get("turn_id") == str(turn.id)
-                    ]
-                    if done and not matching_rows:
+                    # Keep paginating until the target turn is complete and no
+                    # further events exist, so events of the turn that lie beyond
+                    # the current page are still delivered.
+                    if done and not rows:
                         return
                     if not matching_rows and time.monotonic() - last_heartbeat >= 15:
                         last_heartbeat = time.monotonic()

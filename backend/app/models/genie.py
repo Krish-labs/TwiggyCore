@@ -273,3 +273,42 @@ class GeniePendingOrder(Base):
         Uuid, ForeignKey("orders.id", ondelete="RESTRICT")
     )
     last_error_code: Mapped[str | None] = mapped_column(String(64))
+
+
+class GenieApprovalAudit(Base):
+    """Durable record of authenticated browser approval actions and outcomes."""
+
+    __tablename__ = "genie_approval_audit"
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('APPROVE','HIGH_VALUE_ACK','REJECT')",
+            name="ck_genie_approval_audit_action",
+        ),
+        CheckConstraint(
+            "outcome IN ('ACCEPTED','PROCESSING','PLACED','ACKNOWLEDGEMENT_REQUIRED','EXPIRED',"
+            "'DUPLICATE','REJECTED','ACTION_FAILED','PLACEMENT_FAILED','OUTCOME_UNKNOWN')",
+            name="ck_genie_approval_audit_outcome",
+        ),
+        UniqueConstraint("request_id", name="uq_genie_approval_audit_request_id"),
+        Index("ix_genie_approval_audit_pending_created", "pending_order_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    pending_order_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("genie_pending_orders.id", ondelete="RESTRICT"), nullable=False
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("genie_conversations.id", ondelete="RESTRICT"), nullable=False
+    )
+    turn_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("genie_turns.id", ondelete="RESTRICT"), nullable=False
+    )
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(32), nullable=False)
+    request_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    created_at: Mapped[object] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )

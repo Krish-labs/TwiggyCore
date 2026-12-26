@@ -12,7 +12,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.app.core.database import get_db
-from backend.app.core.db_urls import validate_test_database_urls
+from backend.app.core.db_urls import (
+    disposable_test_database_marker,
+    is_disposable_test_database_name,
+    validate_test_database_urls,
+)
 from backend.app.models import Base
 
 
@@ -60,30 +64,42 @@ def postgres_test_engine():
     test_url = os.environ.get("TEST_DATABASE_URL")
     if not test_url:
         pytest.skip("TEST_DATABASE_URL is not configured")
+    token = os.environ.get("TWIGGY_PG_TEST_VERIFICATION_TOKEN")
+    if not token:
+        pytest.fail("disposable PostgreSQL verification token is not configured")
     validated = validate_test_database_urls(os.environ.get("DATABASE_URL"), test_url)
     engine = create_engine(validated, pool_pre_ping=True)
     try:
         with engine.connect() as connection:
-            database, host, port = connection.execute(
-                text("SELECT current_database(), inet_server_addr()::text, inet_server_port()")
+            database, host, port, marker = connection.execute(
+                text(
+                    "SELECT current_database(), inet_server_addr()::text, inet_server_port(), "
+                    "(SELECT shobj_description(oid, 'pg_database') FROM pg_database "
+                    "WHERE datname = current_database())"
+                )
             ).one()
-            expected = make_url(test_url)
-            actual_host = ipaddress.ip_interface(host).ip.compressed
+            expected = make_url(validated)
+            actual_host = ipaddress.ip_interface(host).ip.compressed if host else None
             if expected.host.casefold() == "localhost":
                 expected_hosts = {"127.0.0.1", "::1"}
             else:
                 expected_hosts = {ipaddress.ip_address(expected.host).compressed}
             if (
-                database != "twiggy_genie_test"
+                not is_disposable_test_database_name(database)
+                or database != expected.database
                 or actual_host not in expected_hosts
+                or not ipaddress.ip_address(actual_host).is_loopback
                 or port != expected.port
+                or marker != disposable_test_database_marker(database, token)
             ):
-                raise RuntimeError("PostgreSQL test connection target mismatch")
+                raise RuntimeError("PostgreSQL disposable test identity or marker mismatch")
             revision = connection.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one_or_none()
-            if revision != "0006":
-                raise RuntimeError("PostgreSQL test database must already be migrated to 0006")
+            if revision != "0007":
+                raise RuntimeError(
+                    "PostgreSQL disposable test database must already be migrated to 0007"
+                )
         yield engine
     finally:
         engine.dispose()
@@ -130,5 +146,15 @@ def postgres_client(postgres_session):
 
 
 def pytest_collection_modifyitems(config, items):
-    if config.getoption("-m") == "postgres" and not os.environ.get("TEST_DATABASE_URL"):
-        pytest.exit("-m postgres requires TEST_DATABASE_URL; refusing to fall back", returncode=4)
+    if config.getoption("-m") == "postgres":
+        missing = [
+            name
+            for name in ("TEST_DATABASE_URL", "TWIGGY_PG_TEST_VERIFICATION_TOKEN")
+            if not os.environ.get(name)
+        ]
+        if missing:
+            pytest.exit(
+                "-m postgres requires a runner-created database URL and verification token; "
+                "refusing to fall back",
+                returncode=4,
+            )

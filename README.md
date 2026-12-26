@@ -41,10 +41,7 @@ docs/        # BRIEF.md, PLAN.md, DECISIONS.md, AI_USAGE.md
    placeholder username, for example
    `postgresql+psycopg2://YOUR_POSTGRES_USER@127.0.0.1:5432/twiggy_genie`, only when
    the server's `pg_hba.conf` allows that local account to connect without a password.
-4. Alembic requires an explicit target. Development: `MIGRATION_TARGET=development DATABASE_URL="$DATABASE_URL" uv run --python 3.12 alembic -c backend/alembic.ini upgrade head`. Test: `MIGRATION_TARGET=test DATABASE_URL="$DATABASE_URL" TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run --python 3.12 alembic -c backend/alembic.ini upgrade head`. Test target validation requires the exact
-   `twiggy_genie_test` database and a different normalized host/port/database target.
-   Migration head is `0006` (`0006_genie_approval_streaming.py`). Never target Neon or production with
-   these commands.
+4. Alembic requires an explicit target. Development: `MIGRATION_TARGET=development DATABASE_URL="$DATABASE_URL" uv run --python 3.12 alembic -c backend/alembic.ini upgrade head`. For PostgreSQL verification, use the isolated runner in [docs/POSTGRES_TESTING.md](docs/POSTGRES_TESTING.md); it creates a uniquely named, marker-verified local database and performs the migration cycle without reading `.env`. Never point test commands at an existing application database, Neon, or production.
 4a. For Genie BFF sessions, generate a local base64-encoded 32-byte AES-256-GCM key
    (`python -c "import base64,secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())"`)
    and set `GENIE_TOKEN_ENCRYPTION_KEY` in `.env` (never commit it). Production/preview
@@ -52,18 +49,46 @@ docs/        # BRIEF.md, PLAN.md, DECISIONS.md, AI_USAGE.md
    `GENIE_COOKIE_SECURE=false`; set exact `GENIE_ALLOWED_ORIGINS` for your frontend.
 5. Seed the dataset with `uv run --python 3.12 python backend/scripts/ingest.py
    --data-dir data/raw/twiggy_genie_v1 --db-url "$DATABASE_URL"`.
-6. Read [PostgreSQL test setup and verification](docs/POSTGRES_TESTING.md) before
-   creating or migrating the dedicated test database. Run SQLite/unit tests with
-   `uv run --python 3.12 pytest backend/tests -m "not postgres"`.
-
-Create and verify the dedicated test database explicitly before using a test-target
-migration. Never point `TEST_DATABASE_URL` at the development database. The app does
-not select `TEST_DATABASE_URL`; test fixtures must inject it deliberately.
+6. Read [PostgreSQL test setup and verification](docs/POSTGRES_TESTING.md) before running PostgreSQL tests. The fixtures never create or migrate databases, never select `TEST_DATABASE_URL` as an application fallback, and require the runner-issued verification marker. Run SQLite/unit tests with `uv run --python 3.12 pytest backend/tests -m "not postgres"`.
 
 ## Rules
 
 See `AGENTS.md`. Key rules: fail closed, one implementation (MCP tools call the same
 services as the REST API), money in integer paise, supplied dataset IDs preserved.
+
+## Continuous integration
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pushes and pull requests:
+
+- **Backend job:** `uv lock --check`, `uv sync --frozen --python 3.12`, Ruff check, Ruff
+  format check, and the non-PostgreSQL pytest selection with a non-connectable
+  `DATABASE_URL` sentinel. Tests use in-memory/temporary SQLite fixtures only.
+- **Frontend job:** `npm ci`, `npm run typecheck`, `npm test`, and `npm run build` on
+  Node 22.
+- **Not in CI:** PostgreSQL tests. They require a runner-created, marker-verified
+  disposable database and `TWIGGY_PG_TEST_VERIFICATION_TOKEN`; they remain a separate
+  local workflow documented in [docs/POSTGRES_TESTING.md](docs/POSTGRES_TESTING.md).
+  CI uses no production databases, provider keys, or deployment secrets.
+
+## Feature status
+
+| Area | Implemented | Automated tests | Recorded local verification | Unverified or unavailable |
+|---|---|---|---|---|
+| Auth, profiles, eval token | Argon2 passwords, hashed bearer tokens, profile fields, `POST /api/eval/token` | Backend unit/API tests for invalid, expired, revoked and cross-user access | Local SQLite-based suites pass | No public deployment; no profile-edit endpoint after onboarding |
+| Commerce API | Search filters, deterministic ETA, diet/allergen-filtered menus, one-restaurant carts | Search, menu, cart, guardrail and isolation tests | Local suites pass; PostgreSQL suites passed on an earlier disposable DB | "Price" is the restaurant `price_band` filter only; no rupee-price search parameter |
+| Orders and lifecycle | Preview, atomic confirmation, idempotent placement, high-value rule, lifecycle, cancel | Service/API tests; prior guarded PostgreSQL concurrency runs | Local suites pass | PostgreSQL concurrency not rerun in the latest pass |
+| MCP server | Streamable HTTP `/mcp`, bearer auth on every request, exactly eight typed tools | Real loopback official-client tests; output-schema tests | MCP Inspector CLI 2.20.0 over local SQLite (recorded) | Public `/mcp`, Inspector browser UI and third-party MCP clients are unverified |
+| Genie BFF sessions | HttpOnly cookie, encrypted Twiggy token, CSRF/Origin checks, owner-scoped conversations | Session, custody, isolation, expiry and replay tests | Local suites pass | Hosted cookie/proxy behavior unverified |
+| LangGraph agent | Bounded graph, official `mcp.Client`, policy, prompt, provider adapter, redaction | Graph, policy, tool-schema, injection and BFF tests; scripted conversational eval | Scripted 11-scenario eval passed (recorded) | **No live LLM provider has been configured or evaluated**; see `docs/RELEASE_CHECKLIST.md` |
+| SSE streaming | Persisted events, stable IDs, replay, `Last-Event-ID`, idempotent turns | Parser, pagination, replay, approval and frontend tests | Local suites pass | **Incremental assistant text is unavailable** (graph buffers until a tool-free turn completes); production proxy behavior unverified |
+| Approval, audit and recovery | Encrypted confirmation custody, separate high-value action, audit rows, stale/unknown handling | Approval, idempotency, encryption, audit, stale-placement tests | Local suites pass; disposable PostgreSQL audit run recorded historically | Live browser approval flow and newly revalidated PostgreSQL concurrency are unverified; consent attribution remains unresolved |
+| React frontend | Onboarding, history, chat, tool activity, cards, cart, preview and approval UI | 64 Vitest tests plus strict TypeScript and production build | Local layout inspection and builds pass | **No public live link is deployed or verified** |
+| Deployment | Multi-stage Dockerfile, single-worker command, readiness check, runbook | Route-precedence and config tests | Local image build and route smoke recorded | No hosted deployment, seed or migration has run |
+| Evaluations | Direct-MCP harness (40 intent plans, 15 fixtures) and scripted conversational mode | Runner unit tests and integration tests | Recorded: 46 executed/46 passed direct baseline; 11/11 scripted conversations | **No real-LLM conversational evaluation has been run**; provider cost is `null`; 9 supplied intents are skipped with reasons |
+| Bonus features | None | — | — | Voice, Hinglish, group orders and time/weather suggestions are not implemented |
+
+The detailed phase history and constraints are in the sections below. Nothing in this
+table is a claim of hosted or live-verified behavior.
 
 ## Stage 1 status
 
@@ -75,8 +100,11 @@ services as the REST API), money in integer paise, supplied dataset IDs preserve
 
 ## Stage 3 status — commerce API and carts
 
-Migration `0003` (the local guarded test database is now required at `0006` after Stage 6 Phase 4)
-adds `carts` and `cart_items`. Guardrails live in `backend/app/services/` so the future MCP
+Migration `0003` adds `carts` and `cart_items`. The repository migration head is `0007`;
+the normal local development database `twiggy_genie` was last recorded at revision `0006`,
+and repository head does not mean that revision was applied to any particular database.
+
+Guardrails live in `backend/app/services/` so the future MCP
 server can share them; the REST routes are thin wrappers. All money is integer paise;
 cart prices and totals are recomputed from the database.
 
@@ -130,8 +158,9 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" \
 ## Stage 4 status — orders, confirmation and lifecycle
 
 Migration `0004` adds `order_confirmations`, `orders` and `order_items`. It is purely
-additive; Stage 4 required revision `0004` and the local guarded PostgreSQL test database
-is now required at current head `0006` (Stage 6 Phase 4 adds durable approvals and turns).
+additive; Stage 4 required revision `0004`. The guarded PostgreSQL test path uses a
+runner-created disposable database at repository head `0007`; the normal local
+development database `twiggy_genie` is separate and was last recorded at `0006`.
 
 | Method | Path | Notes |
 |---|---|---|
@@ -204,7 +233,7 @@ client headers are never trusted. The authenticated identity is carried in a Con
 
 | Tool | Arguments | Notes |
 |---|---|---|
-| `search_restaurants` | `cuisine?: str`, `vegetarian?: bool=false`, `max_price_band?: int 1-4`, `min_rating?: float 0-5`, `max_eta_minutes?: int >=1` | Profile city/diet/allergen-scoped search; sanitized names only, no descriptions. |
+| `search_restaurants` | `cuisine?: str`, `vegetarian?: bool=false`, `max_price_band?: int 1-4`, `min_rating?: float 0-5`, `max_eta_minutes?: int >=1` | Profile city/diet/allergen-scoped search; sanitized names only, no descriptions. `max_price_band` is a restaurant category, not a rupee budget; there is no rupee-budget search argument or conversion. |
 | `get_menu` | `restaurant_id: str` | Returns eligible dishes/profile context. Closed restaurants may return `accepting_orders=false` + `closure_reason`; ordering remains blocked. |
 | `add_to_cart` | `dish_id: str`, `quantity?: int=1` | Strict integer 1-99; one-restaurant cart; diet/allergen/availability/budget rules enforced by service layer. |
 | `view_cart` | none | Current user's cart with DB-recomputed prices; empty cart shape when none. |
@@ -302,10 +331,9 @@ disable DNS-rebinding protection. See `.env.example`
 # All non-PostgreSQL tests (includes real loopback MCP protocol/auth/workflow tests)
 .venv/bin/python -m pytest backend/tests -m "not postgres" -q
 
-# Guarded PostgreSQL suite (uses local twiggy_genie_test at revision 0006)
-DATABASE_URL='postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie' \
-TEST_DATABASE_URL='postgresql+psycopg2://user@127.0.0.1:5432/twiggy_genie_test' \
-.venv/bin/python -m pytest backend/tests -m postgres -q
+# Creates a uniquely named disposable local database, migrates through 0007,
+# runs PostgreSQL tests that do not invoke mutating MCP tools, and preserves the DB.
+.venv/bin/python backend/scripts/verify_postgres_audit.py
 
 .venv/bin/ruff check --no-cache backend
 .venv/bin/ruff format --check --no-cache backend
@@ -354,6 +382,12 @@ approval, and separate high-value acknowledgement. Tracking and cancellation go 
 the existing agent; there is no frontend-side commerce API. See the [Round 2 requirement
 matrix](docs/ROUND2_REQUIREMENTS.md) and [walkthrough](docs/ROUND2_WALKTHROUGH.md).
 
+Dish names, prices, ratings, and restaurant availability are rendered from structured
+MCP results. The assistant's post-search/menu text points to those cards instead of
+repeating model-generated catalog facts. A Genie cart add is allowed only with the
+exact dish ID from the latest successful `get_menu` response in the current turn; the
+MCP commerce service still rechecks availability and ordering rules.
+
 ### Genie BFF sessions and persistence (Phase 2)
 
 All Genie endpoints are under `/api/genie`; the browser never receives a Twiggy bearer
@@ -374,6 +408,7 @@ contracts are unchanged.
 | `POST` | `/api/genie/conversations/{id}/messages/stream` | Fetch/ReadableStream SSE; requires an `Idempotency-Key`, session, CSRF, and allowed Origin. Reuse the key to attach/replay; pass `Last-Event-ID` to resume after a sequence. |
 | `GET` | `/api/genie/conversations/{id}/messages` | Owner-scoped ordered messages (`after_sequence`, `limit`). |
 | `GET` | `/api/genie/conversations/{id}/events` | Owner-scoped ordered events (`after_sequence`, `limit`); internal append only. |
+| `GET` | `/api/genie/cart` | Authenticated, Origin/CSRF-protected cart refresh through official MCP `view_cart`; does not call the model. |
 | `GET` | `/api/genie/pending-orders/{id}` | Safe pending summary/status; session, ownership, Origin, and CSRF required. |
 | `POST` | `/api/genie/pending-orders/{id}/approve` | Direct authenticated approval. At or below ₹2,000, invokes placement through official MCP; above it returns `AWAITING_HIGH_VALUE_ACK`. |
 | `POST` | `/api/genie/pending-orders/{id}/acknowledge-high-value` | Separate authenticated action required above ₹2,000; then placement goes through official MCP. |
@@ -412,24 +447,50 @@ contracts are unchanged.
   with fresh nonces and AAD bound to pending-order, user, and conversation IDs. Only the
   opaque pending-order UUID and sanitized preview reach model/browser context. Model tool
   registration permanently excludes `place_order`; the approval service alone calls it.
+- **Approval audit:** migration `0007_genie_approval_audit.py` adds
+  `genie_approval_audit`. Each accepted approval/acknowledgement/rejection action starts
+  as `PROCESSING` and is finalized from authoritative pending-order state; a server UUID
+  correlates audit row, response header, and logs. It is not consent evidence. An audit
+  that cannot be finalized remains `PROCESSING` for later read-only reconciliation from
+  persisted state, with ambiguous placement outcomes left unresolved.
 - **SSE event protocol:** each event has a stable `conversation_id:sequence` ID, event name,
   and JSON data with conversation, turn, sequence, and safe payload. Events are written to
   `genie_conversation_events` before being sent. Supported event names include
   `turn_started`, `assistant_delta`, `tool_call_started`, `tool_call_completed`,
   `tool_call_failed`, `cart_updated`, `order_preview`, `approval_required`,
   `high_value_ack_required`, `order_placed`, `order_rejected`, `assistant_completed`, and
-  `error`. OpenAI-compatible provider deltas are streamed as received; non-streaming
-  providers return one completed-text delta. Scripted tests supply deterministic chunks.
+  `error`. The provider adapter parses provider SSE chunks incrementally, but the agent
+  graph buffers assistant text until a tool-free provider turn completes; tool-call turns
+  and catalog responses may suppress or replace generated text. Persisted SSE replay is
+  implemented; live assistant-text delivery is not.
 - **Reconnect and process lifecycle:** resend the same POST and idempotency key to attach
   or replay; `Last-Event-ID` skips already processed event sequences. Completed turns and
   mutations are not rerun. A browser disconnect leaves the server task running. After a
   process restart, an active turn remains stored until the same key is resumed; after ten
   minutes stale mutation intents are marked unknown. No distributed worker or automatic
   reconciliation is implemented, so ambiguous placements require manual reconciliation.
-- **Migration check (guarded local test DB only):**
-  `MIGRATION_TARGET=test DATABASE_URL="$DATABASE_URL" TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run --python 3.12 alembic -c backend/alembic.ini upgrade head`.
-  Local guarded `twiggy_genie_test` was upgraded `0005 → 0006`, then downgraded to `0005`
-  and re-upgraded; no production/Neon migration was run.
+- **Recovery, audit, and approval limits:** a stale `PLACING` pending order is moved to
+  `OUTCOME_UNKNOWN` by a conditional update when its owner reads it after ten minutes;
+  terminal states are never overwritten and a placement is never replayed automatically.
+  `PROCESSING` approval audits are reconciled only from persisted pending-order state on
+  status reads; ambiguous `PLACING`/`OUTCOME_UNKNOWN` evidence stays unresolved and no
+  placement is retried. `OUTCOME_UNKNOWN` offers only a read-only authenticated owner
+  status refresh. Orders at or below ₹2,000 place after one explicit approval; totals
+  strictly above ₹2,000 require a separate high-value acknowledgement. Session, Origin,
+  and CSRF checks prove authenticated browser request context, not who operated the
+  browser, so they are not proof of personal consent.
+- **Migration status and safeguard:** repository head is `0007` (audit table); the normal
+  local development database `twiggy_genie` was last recorded at `0006`. `0007` was
+  prepared for that database but not applied. `MIGRATION_TARGET=development` now accepts
+  only loopback PostgreSQL on port `5432` targeting `twiggy_genie`, with no query
+  overrides; this static guard cannot prove OS-level host resolution, server identity, or
+  role ownership, so verify the redacted target before running Alembic. The guarded
+  disposable test database was verified through `0007`; repository head is not an
+  applied-revision claim.
+- **Remaining release prerequisites:** PostgreSQL concurrency tests require a newly
+  revalidated disposable database marker, staging must verify reverse-proxy/SSE behavior,
+  and consent attribution, live provider compatibility, and true live assistant text
+  remain unresolved.
 
 ### Evaluation harness
 
@@ -474,6 +535,12 @@ is called by default and the cost is `null`. The model receives only whether a d
 address is saved, not the address itself. Results are written in a separate conversational
 artifact from the historical baseline.
 
+This is a **scripted deterministic** check: the model turns are fixtures, so success
+measures Genie policy, persistence and real local MCP integration. It is not a real-LLM
+evaluation of natural-language understanding, tool selection or clarification quality,
+and no provider cost was incurred. A live-provider conversational evaluation has not been
+implemented or run; treat these figures as policy/integration evidence only.
+
 Latest recorded deterministic conversational run: 11/11 scenarios passed, 1 clarification,
 20 MCP calls (1.8182 average per scenario), 46.078 ms mean turn latency, 0 dietary,
 allergen, or budget violations, 0 prompt-injection failures, 1 blocked unauthorized tool
@@ -491,6 +558,24 @@ attempt, 0 incorrect cart mutations, and 0 unauthorized placements. Provider/mod
 The agent does not bypass MCP by calling commerce REST routes or services directly. See
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the implemented architecture and
 [`docs/PLAN.md`](docs/PLAN.md) for Stage 6 Phases 0–7.
+
+## AI usage summary
+
+AI coding assistants were used to draft and implement the backend stages, MCP server,
+Genie agent, approval and SSE services, frontend, tests, and documentation. The human
+supplied the brief and dataset, approved each stage and scope change, reviewed the
+reported diffs and results, and authorized the guarded local test-database runs that are
+recorded in [`docs/AI_USAGE.md`](docs/AI_USAGE.md). Per-session entries in that log record
+which assistant (for example Accio Work or Codex) produced each change and note reported
+human edits.
+
+No real-model conversation, paid provider call, hosted deployment, or public live-link
+check has been run. Evaluation figures quoted in this README are from the recorded
+deterministic runs, not from a live LLM. Before the walkthrough, the human should be able
+to explain the service-layer guardrails, the server-side confirmation and approval flow,
+the eight MCP tool contracts, and why specific behaviors above are listed as unverified.
+Do not claim unrun capabilities; see [`docs/RELEASE_CHECKLIST.md`](docs/RELEASE_CHECKLIST.md)
+for the current blockers.
 
 ## Getting a test token
 
@@ -551,7 +636,8 @@ No stable inbound Render proxy peer list was found in the reviewed official docu
 Keep `TRUSTED_PROXY_PROVIDER=none` until Render confirms a durable peer boundary; do not
 populate a guessed or broad allowlist. The [Render staging runbook](docs/RENDER_STAGING_RUNBOOK.md)
 covers safe observation, deployment configuration, migration/seed steps, SSE checks, and
-a planning-only cost estimate.
+a planning-only cost estimate. See the [Stage 6 closeout and Stage 7 release checklist](docs/RELEASE_CHECKLIST.md)
+for current verification evidence, unresolved blockers, backup guidance, and release gates.
 
 ### Production environment checklist
 
@@ -569,10 +655,34 @@ a planning-only cost estimate.
 | `GENIE_MCP_URL` | Internal MCP URL, normally `http://127.0.0.1:8000/mcp` |
 | `MCP_ALLOWED_HOSTS` | Exact internal host and exact public MCP hostname/port; no production wildcard |
 | `MCP_ALLOWED_ORIGINS` | Exact permitted origin(s); no wildcard |
-| `GENIE_LLM_PROVIDER` | `openai_compatible` only after provider authorization |
-| `GENIE_LLM_MODEL` | Exact provider model identifier |
-| `GENIE_LLM_API_KEY` | Provider secret in secret manager; never expose as `VITE_*` |
-| `GENIE_LLM_BASE_URL` | Provider's API base URL |
+| `GENIE_LLM_PROVIDER` | Defaults to `unconfigured`; use `openai_compatible` only after provider authorization |
+| `GENIE_LLM_MODEL` | Exact provider model identifier; required when `openai_compatible` is enabled |
+| `GENIE_LLM_API_KEY` | Provider key in the server-side secret manager; required when enabled; never expose as `VITE_*` |
+| `GENIE_LLM_BASE_URL` | Provider's OpenAI-compatible API base URL; required when enabled |
+
+### Configure Genie chat with a real provider
+
+The only implemented live adapter is `openai_compatible`. An operator must choose
+and authorize a compatible provider, then add these values to the **backend deployment's
+secret manager** before restarting the service:
+
+1. Set `GENIE_LLM_PROVIDER=openai_compatible`.
+2. Set `GENIE_LLM_MODEL` to the exact model identifier issued by that provider.
+3. Set `GENIE_LLM_API_KEY` as a backend-only secret.
+4. Set `GENIE_LLM_BASE_URL` to the provider's OpenAI-compatible API base URL.
+5. Confirm provider access/quota and review its data handling, region, and billing terms.
+6. Restart the backend and verify chat with an authorized test account. Check safe provider
+   status codes in the UI; do not paste credentials into chat, source control, or any `VITE_*`
+   variable.
+
+The safe default is `GENIE_LLM_PROVIDER=unconfigured`. `/health/ready` checks database
+connectivity only; a green result does not establish LLM-provider or external MCP readiness.
+Provider configuration preflight before a new turn makes no network or model request.
+Authentication, rate-limit, and runtime availability failures can only be identified after
+an operator-configured request is attempted. A preflight configuration failure is returned
+before a turn or user message is persisted; the UI retains that message for an explicit
+retry using its original idempotency key. No provider is selected automatically and no
+mock model is a production fallback.
 
 Also set `GENIE_SESSION_TTL_HOURS` (default 24),
 `GENIE_SESSION_IDLE_TIMEOUT_MINUTES` (120), `GENIE_MCP_TIMEOUT_SECONDS` (30),
@@ -585,7 +695,9 @@ settings use their validated defaults unless deliberately changed:
 `GENIE_MAX_CONSECUTIVE_TOOL_FAILURES`, `GENIE_MAX_MODEL_CALLS_PER_TURN`,
 `GENIE_HISTORY_MESSAGE_LIMIT`, `GENIE_HISTORY_CHAR_LIMIT`, and
 `GENIE_MAX_USER_MESSAGE_CHARS`. There is no logging-level environment setting; logs go to
-stdout at INFO. `MIGRATION_TARGET=production` is for the migration job only.
+stdout at INFO. The default model-call limit is 6 (hard-capped at 8 in code), so the
+normal search/menu/add/cart-check flow can receive a final response. `MIGRATION_TARGET=production`
+is for the migration job only.
 
 ### Production migration and dataset seeding
 
@@ -603,8 +715,10 @@ APP_ENV=production MIGRATION_TARGET=production uv run --frozen --python 3.12 \
 ```
 
 The explicit target rejects non-production mode, loopback hosts, non-PostgreSQL drivers,
-and the known test database name before connecting. Current migration head is `0006`.
-Verify the migration log and `alembic_version` before seeding. Do not downgrade a live
+and the known test database name before connecting. Repository migration head is `0007`;
+the normal local development database `twiggy_genie` was last recorded at `0006`, and the
+repository head is not evidence that any database has applied it. Verify the migration
+log and `alembic_version` before seeding. Do not downgrade a live
 database as a routine rollback; use a forward fix or the provider's reviewed backup
 recovery process.
 

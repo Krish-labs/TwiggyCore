@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import InternalError
 
+from backend.app.core.db_urls import is_disposable_test_database_name
 from backend.app.core.security import token_hash
 from backend.app.models import (
     AuthToken,
@@ -23,7 +24,7 @@ def test_postgres_test_connection_identity(postgres_test_engine):
         database, _port = connection.execute(
             text("SELECT current_database(), inet_server_port()")
         ).one()
-    assert database == "twiggy_genie_test"
+    assert is_disposable_test_database_name(database)
 
 
 @pytest.mark.postgres

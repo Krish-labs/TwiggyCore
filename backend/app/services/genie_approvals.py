@@ -12,13 +12,27 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from backend.app.core.config import settings
-from backend.app.models import GeniePendingOrder, GenieToolExecution
+from backend.app.models import GenieApprovalAudit, GeniePendingOrder, GenieToolExecution, User
 from backend.app.services.genie_crypto import GenieCryptoError, get_token_cipher
 from backend.app.services.genie_mcp_client import MCPClientError, McpToolGateway
 from backend.app.services.genie_turns import begin_tool_execution, finish_tool_execution
 
 HIGH_VALUE_THRESHOLD_PAISE = 200_000
 ACTIVE_PREVIEW_STATES = ("PENDING_APPROVAL", "AWAITING_HIGH_VALUE_ACK", "READY_TO_PLACE")
+APPROVAL_AUDIT_OUTCOMES = frozenset(
+    {
+        "ACCEPTED",  # Retained for rows created by older application versions.
+        "PROCESSING",
+        "PLACED",
+        "ACKNOWLEDGEMENT_REQUIRED",
+        "EXPIRED",
+        "DUPLICATE",
+        "REJECTED",
+        "ACTION_FAILED",
+        "PLACEMENT_FAILED",
+        "OUTCOME_UNKNOWN",
+    }
+)
 
 
 class PendingOrderNotFound(RuntimeError):
@@ -149,8 +163,11 @@ def capture_preview(
         expires_at=expires_at,
     )
     try:
+        owner = db.scalar(select(User).where(User.id == user_id).with_for_update())
+        if owner is None:
+            raise PendingOrderConflict("preview owner no longer exists")
         db.add(row)
-        # New previews supersede unconsumed previews for this user's same cart.
+        # The owner row serializes first previews too, when no existing preview row can be locked.
         old = db.scalars(
             select(GeniePendingOrder)
             .where(
@@ -192,28 +209,54 @@ def get_pending_order(db: Session, *, user_id: uuid.UUID, pending_order_id: uuid
     if row.status in ACTIVE_PREVIEW_STATES and datetime.now(UTC) >= _utc(row.expires_at):
         row.status = "EXPIRED"
         db.commit()
-    if (
-        row.status == "PLACING"
-        and row.placement_started_at is not None
-        and datetime.now(UTC) - _utc(row.placement_started_at) > timedelta(minutes=10)
-    ):
-        row.status = "OUTCOME_UNKNOWN"
-        row.last_error_code = "PLACEMENT_INTERRUPTED"
-        intent = db.scalar(
-            select(GenieToolExecution)
-            .where(
-                GenieToolExecution.turn_id == row.turn_id,
-                GenieToolExecution.tool_name == "place_order",
-                GenieToolExecution.status == "STARTED",
-            )
-            .with_for_update()
-        )
-        if intent is not None:
-            intent.status = "OUTCOME_UNKNOWN"
-            intent.error_code = "PLACEMENT_INTERRUPTED"
-            intent.completed_at = datetime.now(UTC)
-        db.commit()
+    if row.status == "PLACING" and _is_stale_placement(row):
+        _resolve_stale_placement(db, row)
+        db.refresh(row)
     return row
+
+
+def _is_stale_placement(row: GeniePendingOrder) -> bool:
+    return row.placement_started_at is not None and datetime.now(UTC) - _utc(
+        row.placement_started_at
+    ) > timedelta(minutes=10)
+
+
+def _resolve_stale_placement(db: Session, row: GeniePendingOrder) -> bool:
+    """Recover a placement that never reached a terminal state.
+
+    The conditional update rechecks ``status = 'PLACING'`` so a placement that
+    already reached ``PLACED`` (or any other terminal state) is never
+    overwritten. Only a still-``PLACING`` row is transitioned to
+    ``OUTCOME_UNKNOWN``; an interrupted operation is only classified when a
+    persisted execution intent exists, and a missing execution record proves
+    neither success nor failure.
+    """
+    if not _is_stale_placement(row):
+        return False
+    result = db.execute(
+        update(GeniePendingOrder)
+        .where(
+            GeniePendingOrder.id == row.id,
+            GeniePendingOrder.user_id == row.user_id,
+            GeniePendingOrder.status == "PLACING",
+        )
+        .values(status="OUTCOME_UNKNOWN", last_error_code="PLACEMENT_INTERRUPTED")
+    )
+    if result.rowcount != 1:
+        return False
+    for intent in db.scalars(
+        select(GenieToolExecution).where(
+            GenieToolExecution.turn_id == row.turn_id,
+            GenieToolExecution.tool_name == "place_order",
+        )
+    ).all():
+        if intent.status != "STARTED":
+            continue
+        intent.status = "OUTCOME_UNKNOWN"
+        intent.error_code = "PLACEMENT_INTERRUPTED"
+        intent.completed_at = datetime.now(UTC)
+    db.commit()
+    return True
 
 
 def safe_pending_order(row: GeniePendingOrder) -> dict[str, Any]:
@@ -228,6 +271,98 @@ def safe_pending_order(row: GeniePendingOrder) -> dict[str, Any]:
         "high_value_acknowledgement_required": row.status == "AWAITING_HIGH_VALUE_ACK",
         "order_id": str(row.placed_order_id) if row.placed_order_id else None,
     }
+
+
+def begin_approval_audit(
+    db: Session,
+    *,
+    row: GeniePendingOrder,
+    action: str,
+    request_id: uuid.UUID,
+    now: datetime | None = None,
+) -> GenieApprovalAudit:
+    """Commit a correlated authenticated action before any placement attempt."""
+    audit = GenieApprovalAudit(
+        user_id=row.user_id,
+        pending_order_id=row.id,
+        conversation_id=row.conversation_id,
+        turn_id=row.turn_id,
+        action=action,
+        outcome="PROCESSING",
+        request_id=request_id,
+        created_at=_utc(now or datetime.now(UTC)),
+    )
+    db.add(audit)
+    db.commit()
+    return audit
+
+
+def finish_approval_audit(db: Session, *, audit_id: uuid.UUID, outcome: str) -> None:
+    if outcome not in APPROVAL_AUDIT_OUTCOMES - {"ACCEPTED", "PROCESSING"}:
+        raise ValueError("invalid terminal approval audit outcome")
+    try:
+        audit = db.scalar(
+            select(GenieApprovalAudit).where(GenieApprovalAudit.id == audit_id).with_for_update()
+        )
+        if audit is None:
+            raise RuntimeError("approval audit record disappeared")
+        audit.outcome = outcome
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+
+def _audit_outcome_from_pending(row: GeniePendingOrder | None) -> str | None:
+    """Derive an audit outcome from authoritative pending-order state only.
+
+    Returns ``None`` when the persisted evidence cannot establish the result;
+    the caller must then keep the audit explicitly unresolved (``PROCESSING``).
+    An ambiguous placement (still ``PLACING`` or ``OUTCOME_UNKNOWN``) never
+    becomes a failure.
+    """
+    if row is None:
+        return None
+    if row.status == "PLACED":
+        return "PLACED"
+    if row.status == "FAILED":
+        return "PLACEMENT_FAILED"
+    if row.status == "EXPIRED":
+        return "EXPIRED"
+    if row.status == "REJECTED":
+        return "REJECTED"
+    # PLACING, OUTCOME_UNKNOWN and active preview states are ambiguous: the
+    # outcome cannot be established from the pending order alone.
+    return None
+
+
+def reconcile_pending_order_audit(
+    db: Session, *, user_id: uuid.UUID, pending_order_id: uuid.UUID
+) -> None:
+    """Reconcile ``PROCESSING`` approval audits from persisted state.
+
+    Idempotent: only audits still in ``PROCESSING`` are touched, and the
+    outcome is recomputed from the authoritative pending-order row. No
+    placement is retried and no confirmation or encrypted values are exposed.
+    """
+    audits = db.scalars(
+        select(GenieApprovalAudit).where(
+            GenieApprovalAudit.pending_order_id == pending_order_id,
+            GenieApprovalAudit.outcome == "PROCESSING",
+        )
+    ).all()
+    for audit in audits:
+        row = db.scalar(
+            select(GeniePendingOrder).where(
+                GeniePendingOrder.id == audit.pending_order_id,
+                GeniePendingOrder.user_id == audit.user_id,
+            )
+        )
+        outcome = _audit_outcome_from_pending(row)
+        if outcome is None or outcome not in APPROVAL_AUDIT_OUTCOMES - {"ACCEPTED", "PROCESSING"}:
+            continue
+        audit.outcome = outcome
+        db.commit()
 
 
 def _lock_pending(db: Session, user_id: uuid.UUID, pending_order_id: uuid.UUID):
@@ -296,13 +431,17 @@ async def _place_locked(
     db.commit()
 
     placement_call_key = hashlib.sha256(f"place:{row.id}".encode("ascii")).hexdigest()
-    begin_tool_execution(
-        db,
-        turn_id=row.turn_id,
-        call_key=placement_call_key,
-        tool_name="place_order",
-    )
+    confirmation_id = ""
+    mutation_started = False
+    execution_started = False
     try:
+        begin_tool_execution(
+            db,
+            turn_id=row.turn_id,
+            call_key=placement_call_key,
+            tool_name="place_order",
+        )
+        execution_started = True
         confirmation_id = _decrypt_confirmation(row)
         factory = gateway_factory or McpToolGateway
         gateway = factory(
@@ -311,6 +450,7 @@ async def _place_locked(
             timeout_seconds=settings.genie_mcp_timeout_seconds,
         )
         async with gateway:
+            mutation_started = True
             outcome = await gateway.call_tool(
                 "place_order",
                 {
@@ -321,39 +461,52 @@ async def _place_locked(
     except GenieCryptoError:
         row.status = "FAILED"
         row.last_error_code = "CONFIRMATION_DECRYPTION_FAILED"
-        finish_tool_execution(
-            db,
-            turn_id=row.turn_id,
-            call_key=placement_call_key,
-            status="FAILED",
-            error_code=row.last_error_code,
-        )
+        if execution_started:
+            finish_tool_execution(
+                db,
+                turn_id=row.turn_id,
+                call_key=placement_call_key,
+                status="FAILED",
+                error_code=row.last_error_code,
+            )
         db.commit()
         raise PendingOrderConflict("stored order approval could not be validated") from None
     except MCPClientError as exc:
-        row.status = "OUTCOME_UNKNOWN" if exc.outcome_unknown else "FAILED"
+        terminal_status = "OUTCOME_UNKNOWN" if exc.outcome_unknown else "FAILED"
+        row.status = terminal_status
         row.last_error_code = exc.code
-        finish_tool_execution(
-            db,
-            turn_id=row.turn_id,
-            call_key=placement_call_key,
-            status="OUTCOME_UNKNOWN" if exc.outcome_unknown else "FAILED",
-            error_code=exc.code,
-        )
+        if execution_started:
+            finish_tool_execution(
+                db,
+                turn_id=row.turn_id,
+                call_key=placement_call_key,
+                status=terminal_status,
+                error_code=exc.code,
+            )
         db.commit()
-        raise PendingOrderConflict("order placement outcome is unknown") from None
+        if terminal_status == "OUTCOME_UNKNOWN":
+            raise PendingOrderConflict("order placement outcome is unknown") from None
+        raise PendingOrderConflict("order placement failed") from None
     except Exception:
-        row.status = "OUTCOME_UNKNOWN"
-        row.last_error_code = "MCP_UNAVAILABLE"
-        finish_tool_execution(
-            db,
-            turn_id=row.turn_id,
-            call_key=placement_call_key,
-            status="OUTCOME_UNKNOWN",
-            error_code="MCP_UNAVAILABLE",
-        )
+        if not execution_started:
+            db.rollback()
+            raise
+        terminal_status = "OUTCOME_UNKNOWN" if mutation_started else "FAILED"
+        error_code = "MCP_UNAVAILABLE" if mutation_started else "APPROVAL_EXECUTION_FAILED"
+        row.status = terminal_status
+        row.last_error_code = error_code
+        if execution_started:
+            finish_tool_execution(
+                db,
+                turn_id=row.turn_id,
+                call_key=placement_call_key,
+                status=terminal_status,
+                error_code=error_code,
+            )
         db.commit()
-        raise PendingOrderConflict("order placement outcome is unknown") from None
+        if mutation_started:
+            raise PendingOrderConflict("order placement outcome is unknown") from None
+        raise
     finally:
         confirmation_id = ""
 
@@ -446,6 +599,10 @@ async def acknowledge_high_value(
     row = _lock_pending(db, user_id, pending_order_id)
     current = _utc(now or datetime.now(UTC))
     _expire_if_needed(db, row, current)
+    if row.status == "PLACED":
+        # A duplicate acknowledgement after the placement completed: return the
+        # authoritative placement result without calling placement again.
+        return safe_pending_order(row)
     if row.status != "AWAITING_HIGH_VALUE_ACK" or row.approved_at is None:
         raise PendingOrderConflict("high-value acknowledgement requires prior approval")
     if row.total_paise <= HIGH_VALUE_THRESHOLD_PAISE:

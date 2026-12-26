@@ -9,7 +9,7 @@ import re
 import uuid
 
 from backend.app.agents.graph import AgentGraphDependencies, build_agent_graph
-from backend.app.agents.providers import ModelTurn, ScriptedModel
+from backend.app.agents.providers import ModelStreamEvent, ModelTurn, ScriptedModel
 from backend.app.agents.state import AgentState, AgentToolCall, SafeProfile
 from backend.app.core.config import settings
 from backend.app.services.genie_conversations import list_messages
@@ -107,8 +107,10 @@ def initial(**overrides):
     )
 
 
-def invoke(model, gateway, state=None, limits=None):
-    deps = AgentGraphDependencies(model=model, gateway=gateway, tools_by_name=gateway.tools)
+def invoke(model, gateway, state=None, limits=None, on_event=None):
+    deps = AgentGraphDependencies(
+        model=model, gateway=gateway, tools_by_name=gateway.tools, on_event=on_event
+    )
     graph = build_agent_graph(deps)
     return asyncio.run(graph.ainvoke(state or initial(), config={"recursion_limit": 80}))
 
@@ -127,7 +129,10 @@ def test_graph_routes_from_tool_call_to_tool_execution_then_final_response():
     gateway = FakeGateway()
     result = invoke(model, gateway)
     assert result["stop_reason"] == "completed"
-    assert result["final_response"] == "Here are the matching restaurants."
+    assert result["final_response"] == (
+        "The restaurant cards show the current matching restaurants and their details "
+        "from the ordering service."
+    )
     assert result["tool_call_count"] == 1
     assert gateway.calls == [("search_restaurants", {"cuisine": "south"})]
     assert model.calls[0]["tools"] == [name for name in TOOL_NAMES if name != "place_order"]
@@ -160,7 +165,7 @@ def test_invalid_tool_call_is_blocked_without_gateway_call():
         ]
     )
     gateway = FakeGateway()
-    result = invoke(model, gateway)
+    result = invoke(model, gateway, initial(verified_menu_dish_ids=["D1"]))
     assert gateway.calls == []
     assert any(trace.error_code == "INVALID_TOOL_ARGUMENTS" for trace in result["tool_trace"])
 
@@ -184,7 +189,7 @@ def test_duplicate_mutation_and_placement_are_blocked():
         ModelTurn(content="done"),
     ]
     gateway = FakeGateway()
-    result = invoke(ScriptedModel(repeated_add), gateway)
+    result = invoke(ScriptedModel(repeated_add), gateway, initial(verified_menu_dish_ids=["D1"]))
     assert len(gateway.calls) == 1
     assert any(trace.error_code == "DUPLICATE_TOOL_ATTEMPT" for trace in result["tool_trace"])
 
@@ -467,3 +472,409 @@ def test_bff_conversation_owner_isolation(client, monkeypatch):
         cookies={"genie_session": cookie_b},
     )
     assert attempt.status_code == 404
+
+
+def test_provider_signature_survives_graph_transcript_but_not_tool_data(caplog):
+    signature = "opaque-signature-do-not-leak"
+    model = ScriptedModel(
+        [
+            ModelTurn(
+                tool_calls=[
+                    AgentToolCall(
+                        id="sig-call",
+                        name="view_cart",
+                        arguments={},
+                        provider_metadata={"google_thought_signature": signature},
+                    )
+                ]
+            ),
+            ModelTurn(content="Cart is empty."),
+        ]
+    )
+    gateway = FakeGateway()
+    result = invoke(model, gateway)
+
+    prior_assistant = next(
+        message
+        for message in model.calls[1]["messages"]
+        if message["role"] == "assistant" and message["tool_calls"]
+    )
+    assert prior_assistant["tool_calls"][0]["provider_metadata"] == {
+        "google_thought_signature": signature
+    }
+    assert gateway.calls == [("view_cart", {})]
+    safe_output = json.dumps(
+        {
+            "events": [event.model_dump() for event in result["events"]],
+            "traces": [trace.model_dump() for trace in result["tool_trace"]],
+        },
+        sort_keys=True,
+    )
+    assert signature not in safe_output
+    assert signature not in caplog.text
+
+
+def test_normal_search_menu_add_and_cart_verification_fits_model_budget():
+    model = ScriptedModel(
+        [
+            ModelTurn(
+                tool_calls=[AgentToolCall(id="search", name="search_restaurants", arguments={})]
+            ),
+            ModelTurn(
+                tool_calls=[
+                    AgentToolCall(id="menu", name="get_menu", arguments={"restaurant_id": "R1"})
+                ]
+            ),
+            ModelTurn(
+                tool_calls=[
+                    AgentToolCall(
+                        id="add", name="add_to_cart", arguments={"dish_id": "D1", "quantity": 1}
+                    )
+                ]
+            ),
+            ModelTurn(tool_calls=[AgentToolCall(id="cart", name="view_cart", arguments={})]),
+            ModelTurn(content="Your cart contains one item."),
+        ]
+    )
+    gateway = FakeGateway(
+        [
+            ToolCallOutcome(
+                tool="search_restaurants",
+                ok=True,
+                is_error=False,
+                structured_content={"city": "Pune", "count": 1, "results": []},
+            ),
+            ToolCallOutcome(
+                tool="get_menu",
+                ok=True,
+                is_error=False,
+                structured_content={
+                    "restaurant": {"id": "R1", "name": "Real Kitchen"},
+                    "dishes": [{"id": "D1", "name": "Dosa", "price_paise": 10000}],
+                },
+            ),
+            ToolCallOutcome(
+                tool="add_to_cart",
+                ok=True,
+                is_error=False,
+                structured_content={"cart_id": "cart-1", "item_count": 1, "total_paise": 10000},
+            ),
+            ToolCallOutcome(
+                tool="view_cart",
+                ok=True,
+                is_error=False,
+                structured_content={"cart_id": "cart-1", "item_count": 1, "total_paise": 10000},
+            ),
+        ]
+    )
+    result = invoke(model, gateway)
+
+    assert result["stop_reason"] == "completed"
+    assert result["model_calls"] == 5
+    assert result["final_response"] == (
+        "Your cart update was confirmed. The menu and cart panels show the exact "
+        "item details returned by the ordering service."
+    )
+    assert [name for name, _arguments in gateway.calls] == [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "view_cart",
+    ]
+
+
+def test_model_failure_after_successful_cart_add_does_not_retry_mutation():
+    from backend.app.agents.providers import ModelUnavailableError
+
+    calls = 0
+
+    async def respond(_messages, _tools):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return ModelTurn(
+                tool_calls=[
+                    AgentToolCall(
+                        id="menu-once", name="get_menu", arguments={"restaurant_id": "R1"}
+                    )
+                ]
+            )
+        if calls == 2:
+            return ModelTurn(
+                tool_calls=[
+                    AgentToolCall(
+                        id="add-once",
+                        name="add_to_cart",
+                        arguments={"dish_id": "D1", "quantity": 1},
+                    )
+                ]
+            )
+        raise ModelUnavailableError()
+
+    gateway = FakeGateway(
+        [
+            ToolCallOutcome(
+                tool="get_menu",
+                ok=True,
+                is_error=False,
+                structured_content={"restaurant": {"id": "R1"}, "dishes": [{"id": "D1"}]},
+            ),
+            ToolCallOutcome(
+                tool="add_to_cart",
+                ok=True,
+                is_error=False,
+                structured_content={"cart_id": "cart-1", "item_count": 1, "total_paise": 10000},
+            ),
+        ]
+    )
+    result = invoke(ScriptedModel(responder=respond), gateway)
+
+    assert result["stop_reason"] == "model_error"
+    assert result["error_code"] == "MODEL_PROVIDER_UNAVAILABLE"
+    assert gateway.calls == [
+        ("get_menu", {"restaurant_id": "R1"}),
+        ("add_to_cart", {"dish_id": "D1", "quantity": 1}),
+    ]
+    assert len([trace for trace in result["tool_trace"] if trace.tool == "add_to_cart"]) == 1
+    assert any(
+        event.event_type == "tool.result" and event.payload.get("ok") is True
+        for event in result["events"]
+    )
+
+
+def test_menu_recommendation_prose_cannot_invent_variants_prices_or_ratings():
+    real_menu = {
+        "restaurant": {"id": "R1", "name": "Masala Kitchen 17"},
+        "dishes": [
+            {"id": "D-REG", "name": "Dabeli (Regular)", "price_paise": 11500, "rating": 3.0},
+            {"id": "D-COMBO", "name": "Dabeli (Combo)", "price_paise": 9200, "rating": 4.1},
+            {"id": "P-REG", "name": "Pani Puri (Regular)", "price_paise": 8000, "rating": 4.0},
+        ],
+    }
+    model = ScriptedModel(
+        [
+            ModelTurn(
+                tool_calls=[
+                    AgentToolCall(id="menu", name="get_menu", arguments={"restaurant_id": "R1"})
+                ]
+            ),
+            ModelTurn(
+                content=(
+                    "Try Dabeli (Large) for ₹92, rated 4.9, or Pani Puri (Special), rated 4.7. "
+                    "Masala Kitchen 17 is accepting orders."
+                )
+            ),
+        ]
+    )
+    gateway = FakeGateway(
+        [ToolCallOutcome(tool="get_menu", ok=True, is_error=False, structured_content=real_menu)]
+    )
+
+    result = AgentState.model_validate(invoke(model, gateway))
+    menu_trace = next(trace for trace in result.tool_trace if trace.tool == "get_menu")
+
+    assert result.final_response == (
+        "I found options in the current menu. The menu cards show the exact dish names, "
+        "prices, ratings, and availability returned by the ordering service."
+    )
+    assert "Large" not in result.final_response and "Special" not in result.final_response
+    assert "4.9" not in result.final_response and "₹92" not in result.final_response
+    assert "Masala Kitchen 17" not in result.final_response
+    assert menu_trace.result == real_menu
+    assert result.verified_menu_dish_ids == ["D-REG", "D-COMBO", "P-REG"]
+
+
+def test_prompt_and_policy_keep_placement_in_trusted_approval_flow_only():
+    from backend.app.agents.policies import SAFE_POLICY_MESSAGES, model_visible_tool_names
+    from backend.app.agents.prompts import SYSTEM_PROMPT
+
+    assert "place_order" not in model_visible_tool_names()
+    assert "authenticated, owner-scoped server approval flow" in SYSTEM_PROMPT
+    assert "never invoke place_order or an approval endpoint" in SYSTEM_PROMPT
+    assert "conversational text alone does not authorize" in SYSTEM_PROMPT
+    assert "separate explicit high-value acknowledgement" in SYSTEM_PROMPT
+    assert "disabled in this version" not in SYSTEM_PROMPT
+    assert (
+        "authenticated server approval flow can place" in SAFE_POLICY_MESSAGES["APPROVAL_REQUIRED"]
+    )
+
+
+def test_streamed_catalog_claims_are_not_emitted_before_or_after_menu_verification():
+    class StreamingModel:
+        def __init__(self):
+            self.calls = 0
+
+        async def generate_stream(self, *, messages, tools):
+            self.calls += 1
+            if self.calls == 1:
+                yield ModelStreamEvent(
+                    delta="Dabeli Large, ₹92, rated 4.9. ",
+                    turn=ModelTurn(
+                        tool_calls=[
+                            AgentToolCall(
+                                id="menu", name="get_menu", arguments={"restaurant_id": "R1"}
+                            )
+                        ]
+                    ),
+                )
+            else:
+                yield ModelStreamEvent(
+                    delta="Pani Puri Special, rated 4.7.",
+                    turn=ModelTurn(content="Pani Puri Special, rated 4.7."),
+                )
+
+    emitted = []
+    gateway = FakeGateway(
+        [
+            ToolCallOutcome(
+                tool="get_menu",
+                ok=True,
+                is_error=False,
+                structured_content={"restaurant": {"id": "R1"}, "dishes": [{"id": "D1"}]},
+            )
+        ]
+    )
+    result = AgentState.model_validate(
+        invoke(
+            StreamingModel(),
+            gateway,
+            on_event=lambda name, payload: emitted.append((name, payload)),
+        )
+    )
+
+    assert result.final_response.startswith("I found options in the current menu.")
+    assert not any(name == "assistant_delta" for name, _payload in emitted)
+
+
+def test_add_to_cart_blocks_nonexistent_or_model_invented_dish_id():
+    model = ScriptedModel(
+        [
+            ModelTurn(
+                tool_calls=[
+                    AgentToolCall(id="menu", name="get_menu", arguments={"restaurant_id": "R1"})
+                ]
+            ),
+            ModelTurn(
+                tool_calls=[
+                    AgentToolCall(
+                        id="invented",
+                        name="add_to_cart",
+                        arguments={"dish_id": "D-NOT-REAL", "quantity": 1},
+                    )
+                ]
+            ),
+            ModelTurn(content="I added it."),
+        ]
+    )
+    gateway = FakeGateway(
+        [
+            ToolCallOutcome(
+                tool="get_menu",
+                ok=True,
+                is_error=False,
+                structured_content={"restaurant": {"id": "R1"}, "dishes": [{"id": "D-REAL"}]},
+            )
+        ]
+    )
+
+    result = AgentState.model_validate(invoke(model, gateway))
+    assert gateway.calls == [("get_menu", {"restaurant_id": "R1"})]
+    assert any(
+        trace.tool == "add_to_cart" and trace.error_code == "DISH_NOT_IN_VERIFIED_MENU"
+        for trace in result.tool_trace
+    )
+
+
+def test_similar_menu_names_keep_exact_dish_id_for_cart_add():
+    menu = {
+        "restaurant": {"id": "R1"},
+        "dishes": [
+            {"id": "D-REG", "name": "Dabeli (Regular)"},
+            {"id": "D-COMBO", "name": "Dabeli (Combo)"},
+        ],
+    }
+    model = ScriptedModel(
+        [
+            ModelTurn(
+                tool_calls=[
+                    AgentToolCall(id="menu", name="get_menu", arguments={"restaurant_id": "R1"})
+                ]
+            ),
+            ModelTurn(
+                tool_calls=[
+                    AgentToolCall(
+                        id="add",
+                        name="add_to_cart",
+                        arguments={"dish_id": "D-COMBO", "quantity": 1},
+                    )
+                ]
+            ),
+            ModelTurn(content="Added the combo."),
+        ]
+    )
+    gateway = FakeGateway(
+        [
+            ToolCallOutcome(tool="get_menu", ok=True, is_error=False, structured_content=menu),
+            ToolCallOutcome(
+                tool="add_to_cart",
+                ok=True,
+                is_error=False,
+                structured_content={"cart_id": "cart-1", "item_count": 1, "total_paise": 9200},
+            ),
+        ]
+    )
+
+    result = AgentState.model_validate(invoke(model, gateway))
+    assert gateway.calls[-1] == ("add_to_cart", {"dish_id": "D-COMBO", "quantity": 1})
+    assert result.final_response.startswith("Your cart update was confirmed.")
+
+
+def test_stale_menu_id_is_blocked_after_a_new_menu_replaces_the_verified_list():
+    model = ScriptedModel(
+        [
+            ModelTurn(
+                tool_calls=[
+                    AgentToolCall(id="menu-1", name="get_menu", arguments={"restaurant_id": "R1"})
+                ]
+            ),
+            ModelTurn(
+                tool_calls=[
+                    AgentToolCall(id="menu-2", name="get_menu", arguments={"restaurant_id": "R2"})
+                ]
+            ),
+            ModelTurn(
+                tool_calls=[
+                    AgentToolCall(
+                        id="stale-add",
+                        name="add_to_cart",
+                        arguments={"dish_id": "D1", "quantity": 1},
+                    )
+                ]
+            ),
+            ModelTurn(content="I added it."),
+        ]
+    )
+    gateway = FakeGateway(
+        [
+            ToolCallOutcome(
+                tool="get_menu",
+                ok=True,
+                is_error=False,
+                structured_content={"restaurant": {"id": "R1"}, "dishes": [{"id": "D1"}]},
+            ),
+            ToolCallOutcome(
+                tool="get_menu",
+                ok=True,
+                is_error=False,
+                structured_content={"restaurant": {"id": "R2"}, "dishes": [{"id": "D2"}]},
+            ),
+        ]
+    )
+
+    result = AgentState.model_validate(invoke(model, gateway))
+    assert gateway.calls == [
+        ("get_menu", {"restaurant_id": "R1"}),
+        ("get_menu", {"restaurant_id": "R2"}),
+    ]
+    assert result.verified_menu_dish_ids == ["D2"]
+    assert any(trace.error_code == "DISH_NOT_IN_VERIFIED_MENU" for trace in result.tool_trace)

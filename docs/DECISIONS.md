@@ -598,13 +598,30 @@
   success. Concurrent approval uses a locked pending row plus conditional `READY_TO_PLACE`
   claim before the MCP call. Stage 4 remains authoritative for current cart, delivery,
   price, confirmation expiry, and atomic order idempotency.
+- **Approval audit exception safety.** Each server-accepted approval action is written first
+  with `PROCESSING`, then finalized to a state-derived terminal result (`PLACED`,
+  `ACKNOWLEDGEMENT_REQUIRED`, `REJECTED`, `EXPIRED`, `DUPLICATE`, `PLACEMENT_FAILED`,
+  `ACTION_FAILED`, or `OUTCOME_UNKNOWN`). `ACCEPTED` remains a schema-compatible legacy
+  value but is no longer emitted. Placement is classified as unknown whenever the persisted
+  pending state is `PLACING` or `OUTCOME_UNKNOWN`; generic errors before MCP invocation are
+  known failures, while errors after invocation starts are unknown unless the service has a
+  definitive result. A server-generated UUID is shared by the audit row, `X-Request-ID`
+  response header, and structured log fields; caller-supplied IDs are ignored, and logs
+  exclude tokens, confirmation IDs, and raw exception messages. Audit finalization rolls
+  back a failed transaction and retries once. If the database remains unable to persist the
+  final outcome, the API preserves the already-observed order result and logs that the audit
+  remains `PROCESSING`; a durable terminal write cannot be guaranteed during a persistent
+  database outage.
 - **Phase 4 SSE.** POST streaming requires an idempotency key and stores event payloads
   before delivery. Conversation event sequences are serialized by the existing conversation
   row lock; the stable event ID is `{conversation_id}:{sequence}`. A retry with the same
   request attaches to a running turn or replays persisted events; a changed request under
-  the same key is rejected. OpenAI-compatible streaming forwards actual SSE deltas; the
-  deterministic model can emit configured test chunks, and models without stream support
-  produce one complete-text delta. Disconnect leaves work running because cancelling an
+  the same key is rejected. The OpenAI-compatible adapter parses provider SSE chunks as
+  they arrive, but the agent graph buffers assistant text until a tool-free provider turn
+  completes; tool-call turns and catalog responses may suppress or replace that text.
+  The deterministic model can emit configured test chunks, and models without stream
+  support produce one complete-text delta. Persisted SSE replay is implemented; true live
+  assistant-text delivery is not. Disconnect leaves work running because cancelling an
   in-flight MCP mutation could create a false outcome. No distributed worker or durable
   queue was added. A process restart leaves a turn pending until stale recovery at ten
   minutes, which marks uncertain mutations unknown and requires manual reconciliation.
@@ -626,6 +643,10 @@
   consistent icons. No routing or global state framework was added; the app has one
   conversation workspace and small local state. `lucide-react` supplies tree-shakeable
   icons without introducing a large component system.
+- **INR display precision.** Format paise with up to two fractional rupee digits, omitting
+  decimals for whole rupees. Rounding `₹2,000.01` to `₹2,000` obscured that the amount
+  crosses the strict high-value threshold and is unsafe in an explicit approval dialog.
+  Keep the one-paisa-over threshold fixture rather than weakening the boundary test.
 - **Hosting topology.** Same-origin static hosting with `/api/*` reverse-proxied to a
   long-lived FastAPI process is recommended. It preserves the existing cookie/Origin model
   and supports POST SSE. The Phase 4 in-process worker still cannot resume a turn after
@@ -689,3 +710,252 @@
 - **Limit:** deterministic tests verify application behavior only. The real Render socket
   peer and headers have not been observed, and public ingress behavior has not been tested
   against a deployed Render service.
+
+# Genie chat submission and provider readiness
+
+- **One client turn per action:** The composer uses one form submit path for both button
+  and Enter. A synchronous in-flight ref blocks repeated events before React can render a
+  disabled state. A turn keeps the same idempotency key and last event ID while reconnecting;
+  a separate turn, including identical text after completion, receives a new key.
+- **Readiness boundary:** Before creating a new durable turn, the BFF constructs the
+  explicitly configured provider adapter, which validates local settings without making a
+  network request. If configuration is absent or invalid, it returns a typed safe 503 before
+  any turn or user message is persisted. Existing idempotency keys bypass readiness so
+  completed or in-progress turns remain replayable. Authentication, quota, and provider
+  availability failures cannot be preflighted without a provider request; they are reported
+  only after an operator-configured request starts. No automatic provider or mock fallback
+  is selected. The operator checklist is in `README.md`.
+- **Alternatives:** relying on the disabled button alone was rejected because same-tick
+  Enter/button events can precede React state updates. Persisting a user message and then
+  reporting missing provider configuration was rejected because the turn could not begin.
+  Probing the provider before every turn was rejected because it makes an external request,
+  can consume quota, and still cannot guarantee the subsequent generation request succeeds.
+
+# OpenAI-compatible Gemini assessment
+
+- **Adapter shape:** The implemented adapter posts OpenAI-style chat-completions requests
+  to `{GENIE_LLM_BASE_URL}/chat/completions`, supplies `tools`/`tool_choice=auto`, and
+  reads both non-streaming `message.tool_calls` and streamed `delta.tool_calls`. Google's
+  current OpenAI-compatibility docs show this endpoint and separately demonstrate text
+  streaming and function calling. They do not demonstrate streaming and function calling
+  together. Google's streaming-function-call example instead uses the distinct Interactions
+  API, which this adapter does not implement. Treat Gemini streamed tool execution as
+  unverified until a safe integration test proves the exact combined response format.
+- **Model candidate, not selection:** Google's current compatibility examples use
+  `gemini-helium`, and its model catalog lists that identifier. Its published pricing page
+  currently displays $1.50/1M input and $7.50/1M output tokens for standard paid use, with
+  limited-access free tier. That does not establish account access, quota, eligibility, or
+  actual charges. No Gemini model is recommended for production until streamed tool-call
+  compatibility and account terms are checked. The provider remains `unconfigured`.
+- **Sources:** Google's [OpenAI compatibility](https://ai.google.dev/gemini-api/docs/openai),
+  [model catalog](https://ai.google.dev/gemini-api/docs/models),
+  [pricing](https://ai.google.dev/gemini-api/docs/pricing), and
+  [streaming function calls](https://ai.google.dev/gemini-api/docs/streaming) pages.
+
+## Genie restaurant search schema (2026-12-23)
+
+- The official in-repository MCP `search_restaurants` input schema includes
+  `max_price_band` as an optional integer from 1 through 4. Genie obtains each
+  model-visible tool schema from the just-discovered official MCP schema, and the
+  OpenAI-compatible adapter forwards that `input_schema` unchanged as the
+  function `parameters` schema.
+- `max_price_band` is a restaurant category filter, not a rupee budget. There is
+  no defined rupee-to-band conversion, so the prompt and tool description state
+  that explicit rupee budgets must not be sent as this field; item/order budget
+  enforcement remains in the existing backend services.
+- Unknown arguments remain rejected by policy and MCP validation. No tool
+  parameter or contract was added. The reported runtime rejection is inconsistent
+  with the current repository schema; a stale or different deployed MCP schema
+  is a likely explanation, but cannot be confirmed without access to that runtime.
+
+## Bounded model recovery and cart verification (2026-12-23)
+
+- Retry only explicitly transient provider failures: HTTP 408, 425, 500, 502 and
+  504; HTTP 503 only with valid `Retry-After` or a recognized sanitized transient
+  provider code; HTTP 429 only with `Retry-After`; plus transport timeout/network
+  errors. Authentication, configuration, request-rejection, and rate-limit errors
+  without a reset hint are not retried. At most three total provider attempts are
+  made, with jittered exponential backoff and a three-second retry window. A valid
+  `Retry-After` longer than the remaining window stops retries instead of being
+  shortened.
+- Streaming retries are allowed only before any text or tool-call fragment is
+  observed. Once text is emitted or a tool fragment is seen, disconnects fail the
+  model turn without restarting. A stream without `[DONE]` is incomplete and is
+  never synthesized into a successful response. Provider retries never wrap MCP
+  execution, so `add_to_cart`, `place_order`, and all other tool outcomes retain
+  their existing no-retry / `OUTCOME_UNKNOWN` behavior.
+- Raise the configurable model-call default from four to six (still clamped by the
+  existing hard maximum of eight) because search, menu, add, cart verification,
+  and the final assistant response require five sequential model turns. The tool
+  budget remains eight.
+- Add a session-, Origin-, and CSRF-protected `GET /api/genie/cart` that obtains
+  the encrypted session's bearer token server-side and calls only the official
+  MCP `view_cart` tool. This lets the browser verify current cart state while the
+  LLM is unavailable. It does not access commerce services directly or mutate
+  state. The existing persisted `cart_updated` event remains the immediate view;
+  the new route is the authoritative refresh.
+- Alternatives rejected: retrying every 503 (some provider 503s may be permanent),
+  restarting a partially emitted stream (duplicates or corrupts user-visible
+  output), replaying a mutation after an ambiguous response, and relying on an
+  LLM-generated `view_cart` request when the LLM is unavailable.
+
+## Gemini tool-call thought signatures (2026-12-23)
+
+- Preserve optional `extra_content.google.thought_signature` as opaque, per-call
+  provider metadata in the in-memory agent transcript so Gemini can validate the
+  next function-calling step.
+- Keep this field outside tool arguments and exclude it from persistence, events,
+  traces and logs. Re-emit it only at the provider request's original
+  `extra_content.google.thought_signature` location.
+- Treat provider HTTP 400 as a rejected request, not automatically as invalid
+  environment configuration. Retain only a constrained provider error code and a
+  fixed safe diagnostic message; never retain the raw response message.
+- Dropping metadata breaks Gemini 3 function-calling continuity; persisting it
+  with chat history adds unnecessary exposure and retention. This in-memory
+  approach is scoped to one request/tool loop; cross-turn signature persistence
+  is not implemented.
+
+## Catalog-grounded Genie responses (2026-12-24)
+
+- A menu lookup is the authority for dish IDs in a Genie turn. `add_to_cart` is
+  blocked unless its exact ID appears in the latest successful `get_menu` result
+  for that turn. A later menu lookup replaces the prior allowed ID set; MCP still
+  revalidates availability and all commerce rules when the add executes.
+- Restaurant and menu facts remain structured MCP results rendered by the frontend.
+  After a catalog lookup, the graph replaces model prose with a fixed, neutral
+  response that points to the structured cards. Intermediate streamed text is
+  buffered and discarded for tool-call turns, so generated menu claims are not
+  emitted before the authoritative result arrives.
+- Alternatives rejected: prompt-only constraints (models can still invent
+  variants, prices, ratings, names, or IDs), and matching generated dish names to
+  a menu by fuzzy text (similar variants are ambiguous). The structured menu
+  cards remain the source for names, prices, ratings, and restaurant availability.
+
+## Disposable PostgreSQL approval-audit verification (2026-12-24)
+
+- Keep the existing PostgreSQL test safety boundary, but permit the dedicated
+  verification runner to target only a freshly created local database named
+  `twiggy_genie_audit_verify_<32 lowercase hex characters>`. A matching name is
+  not authorization: the runner generates a one-time random verification token,
+  writes its hash-bound marker to PostgreSQL database metadata, and passes the
+  token only to isolated migration/test child processes. Migration and pytest
+  guards verify the marker, loopback host, port, actual database identity, and
+  generated name before proceeding. `twiggy_genie`, `twiggy_genie_test`, and
+  `schedulai` remain explicitly protected. Existing databases are never reused;
+  collisions abort, and the created database is retained for inspection.
+- Child processes receive a local non-listening `DATABASE_URL` sentinel, the
+  exact generated `TEST_DATABASE_URL`, and a temporary empty working directory;
+  no general-purpose bypass or `.env` read is used. The runner also excludes
+  `test_postgres_mcp.py`, whose integration tests can invoke MCP mutations; the
+  approval integration tests use mocked MCP gateways.
+- Verified on the runner-created database
+  `twiggy_genie_audit_verify_d8ae27610096401a81fe6de419070774`: empty database
+  to Alembic `0006`, upgrade to `0007`, downgrade to `0006` (audit table and
+  index absent), then re-upgrade to `0007`. Schema checks confirmed the model
+  columns, UUID key, timezone-aware timestamp, action/outcome checks, unique
+  request ID, pending-order/created-at index, and all four expected `RESTRICT`
+  foreign keys. The PostgreSQL test selection reported 42 passed, 431
+  deselected, and 7 warnings; safety guard tests reported 28 passed. The
+  database was not dropped. No existing application database, hosted database,
+  live MCP mutation, user, order, or cart was accessed or modified.
+- Alternative rejected: allowing any local database with a name prefix. Names
+  are predictable metadata and cannot prove that this runner created the target;
+  the one-time marker and live server/database identity checks provide that
+  ownership proof without weakening the existing fail-closed guards.
+
+## Approval intent and release review findings (2026-12-24)
+
+- The BFF verifies a valid session, owner-scoped pending order, Origin, CSRF token,
+  and an explicit approval/acknowledgement request. This is evidence that an
+  authenticated browser session submitted the action; it does **not** establish
+  that the account holder personally initiated it or prove human consent. That
+  audit limitation remains unresolved. The service cannot infer human intent from
+  a bearer/session credential or caller-controlled request identifier.
+- Do not describe the audit row as proof of personal user consent. Preserve the
+  request correlation ID for operational traceability only; it is not consent
+  evidence. Alternatives such as treating a valid session, Origin, CSRF, or a
+  generated request ID as proof were rejected because each establishes request
+  context, not who was physically operating the browser.
+- The Stage 7 read-only review found release blockers that need code-level review
+  and approval before a live Genie release: production-mode validation currently
+  depends on `APP_ENV=production` being supplied (the settings default is
+  `development`); streamed provider error handling parses a response body before
+  consuming it and retries can exceed the configured streaming retry window;
+  concurrent preview capture can race while superseding prior previews; and the
+  frontend can leave expired high-value acknowledgement actions enabled and does
+  does not offer a safe status refresh for `OUTCOME_UNKNOWN`. These were findings,
+  not fixes; no application code was changed in that read-only review.
+
+## Stage 6 release blocker remediation (2026-12-24)
+
+- The production Docker runtime explicitly sets `APP_ENV=production`; local `Settings`
+  continue to default to development. Existing production validation remains fail-closed for
+  missing/placeholder token secrets, default database URL, invalid/missing Genie encryption
+  key, insecure cookies, and local/wildcard Genie origins. Host-injected values are still
+  required; the image contains no deployment secrets.
+- Streamed non-2xx provider responses are fully read before sanitized status/error parsing.
+  Unread/malformed/non-JSON bodies must retain typed safe errors, never raw provider body or
+  authorization data. Streaming retry attempts receive only the remaining shared three-second
+  retry window; `Retry-After` beyond the remaining window stops retries. The first provider
+  attempt remains governed by the normal provider timeout. No retry occurs after text or tool
+  activity; ambiguous MCP mutation handling is unchanged.
+- Preview capture takes a row lock on the existing owner `users` row before inserting and
+  superseding active previews. This serializes captures even when no preview row exists yet,
+  without a schema change. PostgreSQL concurrency coverage was added; no real PostgreSQL
+  database is contacted by the non-PostgreSQL test run.
+- Frontend approval and high-value acknowledgement fail closed on invalid or elapsed expiry
+  and recheck before the final action. Backend expiry validation is unchanged and authoritative.
+  Exactly ₹2,000 still requires only the ordinary approval; amounts above it require a separate
+  acknowledgement.
+- `OUTCOME_UNKNOWN` refresh uses the existing authenticated, owner-scoped pending-order GET.
+  It reports the persisted status and keeps manual resolution messaging when still unknown. It
+  never calls `place_order`, `track_order`, or another MCP tool and does not offer retry.
+- Model prompt and policy state the trust boundary: preview is available; model placement and
+  approval are not. Only the authenticated server approval routes can initiate placement; no
+  conversational wording authorizes it.
+- **Live assistant text remains buffered and unresolved.** Provider SSE chunks are parsed as
+  they arrive, but the graph withholds ordinary assistant deltas until it knows the completed
+  turn has no tool call. Removing that hold could expose intermediate model text before an MCP
+  action or before catalog verification. Persisted SSE replay is implemented, but true live
+  assistant-text emission needs a design that preserves this safety boundary and event ordering.
+  No provider/host behavior is claimed tested.
+- No migration is required for this pass. Consent attribution, live provider compatibility,
+  reverse-proxy/SSE behavior, production secret provisioning, and deployment remain outside
+  this code-only change and require separate decisions/authorization.
+
+## Stage 6 final remediation and migration status (2026-12-25)
+
+- **Migration status:** the repository Alembic head is `0007`
+  (`0007_genie_approval_audit.py`). The normal local development database `twiggy_genie`
+  was previously recorded at `0006`; `0007` has not been applied there. A repository head
+  is not evidence of the revision applied to any database; `alembic_version` remains
+  authoritative and no migration was run in this pass.
+- **Development migration target safeguard:** `MIGRATION_TARGET=development` now accepts
+  only PostgreSQL (`postgresql+psycopg2`) on a loopback host (`localhost`, `127.0.0.1`,
+  `::1`), port `5432`, targeting exactly `twiggy_genie`, with no query connection
+  overrides. Other hostnames, ports, arbitrary or protected database names, and overrides
+  fail closed before connecting. The static guard cannot prove OS-level host resolution,
+  server identity, or role ownership without connecting; operators must verify the
+  redacted target identity before running Alembic.
+- **Provider error-body bound:** streamed non-2xx provider bodies are consumed with a
+  genuine byte cap enforced per chunk, independent of `Content-Length`; declared
+  oversized bodies are not read, and the response stream is closed after the cap. The
+  streaming attempt deadline still bounds slow error reads, and typed sanitized
+  classifications remain unchanged. No raw provider body or credentials enter errors.
+- **Frontend exact paise:** API responses and SSE payloads convert numeric `*_paise`
+  JSON literals to exact integer strings with a string-aware scanner before `JSON.parse`.
+  Money never passes through a JavaScript `Number` for values above
+  `Number.MAX_SAFE_INTEGER`; the formatter uses `BigInt`, rejects unsafe Numbers, and the
+  preview → `PendingOrder` → final approval dialog path uses the exact string. Backend
+  JSON contract is unchanged.
+- **Recovery and audit limitations:** stale `PLACING` pending orders transition to
+  `OUTCOME_UNKNOWN` only on owner-scoped reads after ten minutes via a conditional update;
+  interrupted placement is never replayed. `PROCESSING` approval audits reconcile only
+  from persisted pending-order state on status reads; ambiguous states stay unresolved.
+  `OUTCOME_UNKNOWN` offers read-only status refresh. Exactly ₹2,000 needs ordinary
+  approval; strictly above requires separate high-value acknowledgement.
+- **Unresolved:** session/Origin/CSRF/request UUID do not prove personal consent or which
+  human operated the browser. PostgreSQL concurrency tests require a freshly revalidated
+  disposable-database marker/token and were not rerun in this pass. Staging must verify
+  reverse-proxy/SSE/timeout behavior, trusted-proxy identity, complete browser approval,
+  live provider compatibility, and true live assistant text. None is claimed verified.

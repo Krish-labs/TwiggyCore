@@ -17,6 +17,7 @@ _VALID_RATE_LIMIT_SECRET = "rlm-" + "b" * 40
 _VALID_DB_URL = "postgresql+psycopg2://app:not-real@db.example.invalid:5432/twiggy"
 _VALID_GENIE_KEY = base64.b64encode(b"k" * 32).decode("ascii")
 _VALID_GENIE_ORIGIN = "https://app.example.invalid"
+_VALID_GENIE_MCP_URL = "http://mcp.example.invalid/mcp"
 
 
 def _make_request(
@@ -52,6 +53,7 @@ def test_dockerfile_uses_single_uvicorn_worker_and_builds_frontend():
     assert "npm run build" in dockerfile
     assert "uv sync --frozen --no-dev --no-install-project" in dockerfile
     assert "--workers 1" in dockerfile
+    assert "APP_ENV=production" in dockerfile
     assert "exec /opt/venv/bin/uvicorn backend.app.main:app" in dockerfile
     assert "frontend/dist" in dockerfile
 
@@ -103,6 +105,19 @@ def test_settings_defaults_allow_local_development():
     assert "http://localhost:5173" in cfg.genie_allowed_origin_list
 
 
+def test_production_settings_fail_closed_when_required_runtime_values_are_missing():
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, app_env="production")
+
+
+def test_docker_runtime_declares_production_mode_by_default():
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    runtime = dockerfile.split("FROM python:3.12-slim AS runtime", maxsplit=1)[1]
+    env_block = runtime.split("\nRUN ", maxsplit=1)[0]
+    assert "APP_ENV=production" in env_block
+    assert "APP_ENV=development" not in env_block
+
+
 def test_settings_rejects_unknown_trusted_proxy_provider():
     with pytest.raises(ValidationError):
         Settings(_env_file=None, trusted_proxy_provider="cloudflare")
@@ -140,6 +155,7 @@ def test_deployed_settings_accept_valid_distinct_secrets_and_db_url(env_kwargs):
         rate_limit_hmac_secret=_VALID_RATE_LIMIT_SECRET,
         genie_token_encryption_key=_VALID_GENIE_KEY,
         genie_allowed_origins=_VALID_GENIE_ORIGIN,
+        genie_mcp_url=_VALID_GENIE_MCP_URL,
         **env_kwargs,
     )
     assert cfg.is_deployed is True
@@ -177,6 +193,7 @@ def test_deployed_settings_reject_placeholder_or_short_secrets_without_leaking(
         "rate_limit_hmac_secret": _VALID_RATE_LIMIT_SECRET,
         "genie_token_encryption_key": _VALID_GENIE_KEY,
         "genie_allowed_origins": _VALID_GENIE_ORIGIN,
+        "genie_mcp_url": _VALID_GENIE_MCP_URL,
         **env_kwargs,
     }
     kwargs[field_name] = bad_value
@@ -482,6 +499,7 @@ def test_mcp_transport_security_accepts_explicit_production_hosts_and_origins():
         mcp_allowed_origins="https://app.twiggy.example.com,https://app.twiggy.example.com:443",
         genie_token_encryption_key=_VALID_GENIE_KEY,
         genie_allowed_origins=_VALID_GENIE_ORIGIN,
+        genie_mcp_url=_VALID_GENIE_MCP_URL,
     )
     assert cfg.is_deployed is True
     assert cfg.mcp_allowed_host_list == [
@@ -561,6 +579,7 @@ def test_genie_settings_accept_explicit_production_origin_and_dev_overrides():
         rate_limit_hmac_secret=_VALID_RATE_LIMIT_SECRET,
         genie_token_encryption_key=_VALID_GENIE_KEY,
         genie_allowed_origins="https://genie.example.invalid",
+        genie_mcp_url=_VALID_GENIE_MCP_URL,
     )
     assert production.genie_allowed_origin_list == ["https://genie.example.invalid"]
     development = Settings(

@@ -141,7 +141,7 @@ Stage 6 is consistently numbered as Phases 0–7. Stages 1–5 above remain unch
 
 **Done when:** browser receives no Twiggy token, refresh restores conversation state, and cross-user access is denied by tests. (Phase 2 complete; agent/LLM integration followed in Phase 3.)
 
-### Phase 3: Genie agent and MCP/LLM integration (implemented; final verification pending)
+### Phase 3: Genie agent and MCP/LLM integration (implemented; local verification recorded)
 
 - [x] Implement bounded LangGraph StateGraph with state construction, model, tool policy, execution, error recovery, preview, and final response routing. Order placement stays blocked pending Phase 4 approval UX.
 - [x] Use official `mcp.Client` with tools discovered via `tools/list`; enforce exact eight-tool allowlist, input schema validation, max 8 tool calls/turn, max 2 same-failure attempts, max 3 consecutive failures, and no retry of mutating calls
@@ -152,7 +152,7 @@ Stage 6 is consistently numbered as Phases 0–7. Stages 1–5 above remain unch
 - [x] Add deterministic graph, persistence, policy, prompt-injection, schema, auth custody/isolation, and real SDK transport tests
 - [x] Add separate deterministic conversational evaluation using six fixture conversations and real local Streamable HTTP MCP; preserve the direct-MCP baseline and report conversational metrics separately
 
-**Done when:** integration tests prove no unapproved/duplicate placement, tool errors are safe, and injection fixtures are ignored by the agent. Agent acceptance tests passed with model placement disabled; Phase 4 has since added trusted server-side placement after explicit user actions. The guarded PostgreSQL regression suite passes at revision `0006`.
+**Done when:** integration tests prove no unapproved/duplicate placement, tool errors are safe, and injection fixtures are ignored by the agent. Agent acceptance tests passed with model placement disabled; Phase 4 has since added trusted server-side placement after explicit authenticated browser actions. The Stage 6 disposable PostgreSQL audit suite passed at revision `0007`; see the closeout record below. This does not verify live-provider streaming or deployment behavior.
 
 ### Phase 4: Streaming API and durable order approval (implemented; verification recorded below)
 
@@ -209,6 +209,21 @@ operator separately authorizes provider access, database use, paid model configu
 and deployment.
 
 **Done when:** live link works without the developer, and documented results match actual verified capabilities.
+
+### Stage 6 closeout and Stage 7 release gate (2026-12-24)
+
+- [x] Preserve the existing uncommitted work; no reset, stash, cleanup, or commit
+- [x] Back up local `twiggy_genie` after confirming `127.0.0.1:5432` and role `krishgupta`; custom-format archive verified with `pg_restore --list` and mode `0600`
+- [x] Confirm local development revision `0006`, required parent tables present, and audit table absent; do not migrate without a separate approval
+- [x] Record disposable database migration cycle and PostgreSQL results in `docs/DECISIONS.md` and `docs/AI_USAGE.md`
+- [x] Run isolated non-PostgreSQL backend tests, frontend tests, TypeScript, production frontend build, Ruff, format, lock, and diff checks; exclude real MCP mutation tests
+- [x] Remediate the code-review findings in `docs/RELEASE_CHECKLIST.md` that can be safely fixed in code; regression tests and current verification are recorded there. Incremental assistant-text streaming remains explicitly unresolved.
+- [ ] Resolve the human-consent attribution limitation or explicitly accept it as a product risk; correlation IDs do not prove consent
+- [ ] Perform authorized live-provider compatibility checks and host/proxy/SSE smoke tests; no provider or hosting service was accessed here
+- [ ] Apply migration `0007` to local development only after separate approval and post-backup target re-verification
+- [ ] Deploy only from an approved immutable release commit after all blocking checks pass
+
+**Current gate:** migration `0007` is prepared but not executed on local `twiggy_genie`; no hosted resources or deployment are authorized. The precise command and current test evidence are in `docs/RELEASE_CHECKLIST.md`.
 
 ---
 

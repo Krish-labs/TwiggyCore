@@ -12,6 +12,7 @@ Filters dishes by:
 from datetime import datetime
 
 from backend.app.models import KNOWN_ALLERGENS, Dish, DishAllergen, Restaurant
+from backend.app.services.eta import IST
 
 
 def validate_profile(profile):
@@ -39,6 +40,11 @@ def parse_open_hours(open_hours, now):
     start_s, end_s = open_hours.split("-")
     start = datetime.strptime(start_s, "%H:%M").time()
     end = datetime.strptime(end_s, "%H:%M").time()
+    # Restaurant hours are stored as India-local wall-clock values. Keep naive
+    # injected datetimes as IST for backwards-compatible tests; convert aware
+    # datetimes so UTC or another caller timezone cannot shift availability.
+    if now.tzinfo is not None and now.utcoffset() is not None:
+        now = now.astimezone(IST)
     t = now.time()
     if start < end:
         return start <= t < end
@@ -47,10 +53,14 @@ def parse_open_hours(open_hours, now):
 
 
 def closure_reason(restaurant, now):
-    """Return why a restaurant is not accepting orders, or None when it is.
+    """Return the authoritative restaurant availability reason, if any.
 
+    Availability requires source availability, the open flag, and the current
+    Asia/Kolkata time inside the half-open operating interval ``[open, close)``.
     Malformed or missing ``open_hours`` fails closed as ``invalid_open_hours``.
     """
+    if not restaurant.source_available:
+        return "unavailable"
     if not restaurant.is_open:
         return "temporarily_closed"
     try:

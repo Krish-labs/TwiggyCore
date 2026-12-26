@@ -117,6 +117,44 @@ def _cap_clarifying_questions(response: str) -> str:
     return response[: first + 1]
 
 
+def _verified_catalog_response(state: AgentState) -> str:
+    """Keep model prose away from factual catalog fields rendered from MCP data."""
+    if state.catalog_context == "get_menu":
+        if not state.verified_menu_dish_ids:
+            return "The ordering service returned no eligible dishes for that menu."
+        if state.cart_mutation_confirmed:
+            return (
+                "Your cart update was confirmed. The menu and cart panels show the exact "
+                "item details returned by the ordering service."
+            )
+        return (
+            "I found options in the current menu. The menu cards show the exact dish names, "
+            "prices, ratings, and availability returned by the ordering service."
+        )
+    if state.catalog_context == "search_restaurants":
+        return (
+            "The restaurant cards show the current matching restaurants and their details "
+            "from the ordering service."
+        )
+    if state.catalog_context == "catalog_error":
+        return "I couldn't load the current catalog from the ordering service. Please try again."
+    return ""
+
+
+def _verified_menu_ids(payload: Any) -> list[str]:
+    """Extract distinct IDs from a successful get_menu response, failing closed."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("dishes"), list):
+        return []
+    ids: list[str] = []
+    for dish in payload["dishes"]:
+        if not isinstance(dish, dict) or not isinstance(dish.get("id"), str) or not dish["id"]:
+            return []
+        ids.append(dish["id"])
+    if len(ids) != len(set(ids)):
+        return []
+    return ids
+
+
 def build_agent_graph(deps: AgentGraphDependencies):
     """Compile the Phase 3 agent graph with explicit conditional transitions."""
 
@@ -131,33 +169,38 @@ def build_agent_graph(deps: AgentGraphDependencies):
         try:
             turn: ModelTurn | None = None
             streamed_chars = 0
+            streamed_deltas: list[str] = []
             stream = getattr(deps.model, "generate_stream", None)
             if callable(stream):
                 async for item in stream(messages=state.messages, tools=tools):
-                    if item.delta and deps.on_event is not None:
+                    if item.delta:
                         remaining = MAX_STREAMED_ASSISTANT_CHARS - streamed_chars
                         if remaining <= 0:
                             continue
                         delta = item.delta[:remaining]
                         streamed_chars += len(delta)
-                        deps.on_event(
-                            "assistant_delta",
-                            {"conversation_id": state.conversation_id, "delta": delta},
-                        )
+                        streamed_deltas.append(delta)
                     if item.turn is not None:
                         turn = item.turn
             else:
                 turn = await deps.model.generate(messages=state.messages, tools=tools)
-                if turn.content and deps.on_event is not None:
-                    deps.on_event(
-                        "assistant_delta",
-                        {
-                            "conversation_id": state.conversation_id,
-                            "delta": turn.content[:MAX_STREAMED_ASSISTANT_CHARS],
-                        },
-                    )
             if turn is None:
                 raise ModelError("The language model returned an incomplete stream.")
+            # Tool-call text is intermediate model output. Hold deltas until the
+            # call completes so catalog claims can be replaced with MCP-backed UI.
+            if not turn.tool_calls and state.catalog_context is None and deps.on_event is not None:
+                deltas = streamed_deltas or ([turn.content] if turn.content else [])
+                remaining = MAX_STREAMED_ASSISTANT_CHARS
+                for delta in deltas:
+                    if remaining <= 0:
+                        break
+                    safe_delta = delta[:remaining]
+                    remaining -= len(safe_delta)
+                    if safe_delta:
+                        deps.on_event(
+                            "assistant_delta",
+                            {"conversation_id": state.conversation_id, "delta": safe_delta},
+                        )
         except ModelError as exc:
             logger.warning(
                 "Genie model error code=%s conversation_id=%s",
@@ -202,11 +245,12 @@ def build_agent_graph(deps: AgentGraphDependencies):
                         id=call.id,
                         name=call.name,
                         arguments=cleaned_args if isinstance(cleaned_args, dict) else {},
+                        provider_metadata=call.provider_metadata,
                     )
                 )
             assistant = AgentMessage(
                 role="assistant",
-                content=turn.content or "",
+                content=(turn.content or "") if state.catalog_context is None else "",
                 tool_calls=transcript_calls,
             )
             return {
@@ -214,7 +258,8 @@ def build_agent_graph(deps: AgentGraphDependencies):
                 "messages": [*state.messages, assistant],
                 "pending_calls": list(turn.tool_calls),
             }
-        final = (turn.content or "").strip() or FALLBACK_MESSAGES["completed"]
+        catalog_response = _verified_catalog_response(state)
+        final = catalog_response or (turn.content or "").strip() or FALLBACK_MESSAGES["completed"]
         assistant = AgentMessage(role="assistant", content=final)
         return {
             "model_calls": model_calls,
@@ -233,6 +278,15 @@ def build_agent_graph(deps: AgentGraphDependencies):
         error_code = state.error_code
         for call in state.pending_calls:
             decision = evaluate_tool_call(projected, call, deps.tools_by_name)
+            if decision.allowed and call.name == "add_to_cart":
+                dish_id = call.arguments.get("dish_id")
+                refresh_pending = any(pending.name == "get_menu" for pending in state.pending_calls)
+                if refresh_pending or dish_id not in projected.verified_menu_dish_ids:
+                    decision = type(decision)(
+                        allowed=False,
+                        code="DISH_NOT_IN_VERIFIED_MENU",
+                        message=SAFE_POLICY_MESSAGES["DISH_NOT_IN_VERIFIED_MENU"],
+                    )
             if decision.allowed:
                 allowed.append(call)
                 key = canonical_tool_key(call.name, call.arguments)
@@ -301,6 +355,9 @@ def build_agent_graph(deps: AgentGraphDependencies):
         preview = state.preview
         error_code = state.error_code
         stop_reason = state.stop_reason
+        catalog_context = state.catalog_context
+        verified_menu_dish_ids = list(state.verified_menu_dish_ids)
+        cart_mutation_confirmed = state.cart_mutation_confirmed
         max_calls = effective_max_tool_calls(state)
         max_failures = effective_max_consecutive_failures(state)
 
@@ -313,6 +370,14 @@ def build_agent_graph(deps: AgentGraphDependencies):
             tool_call_count += 1
             sanitized_args = sanitize_tool_payload(call.arguments, tool_name=call.name)
             sanitized_args = sanitized_args if isinstance(sanitized_args, dict) else {}
+            if call.name == "get_menu":
+                catalog_context = None
+                verified_menu_dish_ids = []
+                cart_mutation_confirmed = False
+            elif call.name == "search_restaurants":
+                catalog_context = None
+                verified_menu_dish_ids = []
+                cart_mutation_confirmed = False
             if deps.before_tool_call is not None:
                 deps.before_tool_call(call)
             try:
@@ -320,6 +385,9 @@ def build_agent_graph(deps: AgentGraphDependencies):
             except MCPClientError as exc:
                 if deps.after_tool_call is not None:
                     deps.after_tool_call(call, None, exc)
+                if call.name in {"search_restaurants", "get_menu"}:
+                    catalog_context = "catalog_error"
+                    verified_menu_dish_ids = []
                 consecutive_failures += 1
                 message = exc.safe_message
                 messages.append(
@@ -366,6 +434,9 @@ def build_agent_graph(deps: AgentGraphDependencies):
             except Exception as exc:  # defensive: never expose raw exception details
                 if deps.after_tool_call is not None:
                     deps.after_tool_call(call, None, exc)
+                if call.name in {"search_restaurants", "get_menu"}:
+                    catalog_context = "catalog_error"
+                    verified_menu_dish_ids = []
                 logger.warning(
                     "Genie unexpected tool error type=%s conversation_id=%s",
                     type(exc).__name__,
@@ -459,6 +530,10 @@ def build_agent_graph(deps: AgentGraphDependencies):
                         },
                     )
                 )
+                if call.name == "search_restaurants":
+                    catalog_context = "catalog_error"
+                elif call.name == "get_menu":
+                    catalog_context = "catalog_error"
                 executed_ids.add(call.id)
                 continue
 
@@ -498,6 +573,13 @@ def build_agent_graph(deps: AgentGraphDependencies):
                     outcome.structured_content or {}, tool_name=call.name
                 )
                 sanitized_result = cleaned if isinstance(cleaned, dict) else {}
+                if call.name == "search_restaurants":
+                    catalog_context = "search_restaurants"
+                elif call.name == "get_menu":
+                    catalog_context = "get_menu"
+                    verified_menu_dish_ids = _verified_menu_ids(sanitized_result)
+                elif call.name == "add_to_cart":
+                    cart_mutation_confirmed = True
             messages.append(
                 AgentMessage(
                     role="tool",
@@ -582,6 +664,9 @@ def build_agent_graph(deps: AgentGraphDependencies):
             "attempt_counts": attempt_counts,
             "preview": preview,
             "error_code": error_code,
+            "catalog_context": catalog_context,
+            "verified_menu_dish_ids": verified_menu_dish_ids,
+            "cart_mutation_confirmed": cart_mutation_confirmed,
         }
         if stop_reason is not None:
             update["stop_reason"] = stop_reason

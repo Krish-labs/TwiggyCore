@@ -1,8 +1,11 @@
 # Render staging readiness runbook
 
 This is preparation only. No Render service, database, model provider, custom domain,
-or deployment has been created. The source change is committed locally only after the
-review below; a staging deployment will need a separately authorized push/deploy.
+or deployment has been created. The source checkpoint is locally committed at
+`3c8e731` (`Add secure Render proxy support and staging runbook`) on `stage-6-genie`;
+the working tree was clean at review time. The branch has no upstream configured, and
+GitHub reachability could not be verified because DNS resolution failed. Any push and
+deployment require separate authorization.
 
 ## Proxy trust decision
 
@@ -44,6 +47,62 @@ deployment architecture can enforce an equivalent exclusive ingress boundary.
 - Set `TRUSTED_PROXY_PROVIDER=none` for initial staging and leave
   `TRUSTED_PROXY_PEER_IPS` empty. Do not enable Render mode based only on observed IPs or
   the presence of `CF-Ray`.
+
+## Billing, capacity and recovery notes
+
+The estimate below uses the current public Render list prices reviewed on 2026-12-23.
+The recommended planning sizes are one `1c-2g` web service (1 CPU, 2 GB RAM) and one
+`0.5c-1g` Postgres instance (0.5 CPU, 1 GB RAM), both in Singapore. This is a sizing
+proposal, not a capacity guarantee: the application has not been load-tested on Render.
+Render bills paid compute by active time, and the 1-worker/1-instance architecture must
+remain in place for the in-process SSE and MCP state.
+
+Render's Hobby workspace is listed at $0/month. Its current list prices are $25/month for
+the `1c-2g` web service and $19/month for `0.5c-1g` Postgres. Five GB of provisioned
+Postgres storage is $0.30/GB-month, or $1.50/month. The resulting estimate is **$45.50
+USD/month** before taxes and any usage outside included allowances. Using the FBIL
+USD/INR reference rate of ₹92.9061 on 2026-12-23, this is approximately **₹4,227/month**;
+the INR figure is a conversion estimate, not a Render charge. [Render pricing](https://render.com/pricing)
+and [RBI current rates (source: FBIL)](https://rbi.org.in/home.aspx) are the references.
+
+The Hobby workspace currently includes 5 GB monthly outbound bandwidth and 500 standard
+build-pipeline minutes; listed overage rates are $0.15/GB and $5 per 1,000 standard
+pipeline minutes. Two custom domains are included, but this proposal uses the assigned
+`onrender.com` hostname and has no custom-domain cost. Prices, allowances and any taxes
+can change. The account and billing configuration were not inspected. Render accepts
+major credit and debit cards; its pricing FAQ says card verification can create a
+refunded $1 USD transaction. No card was added and no charge occurred. [Render pricing
+and billing FAQ](https://render.com/pricing)
+
+Paid Render Postgres includes point-in-time recovery. Hobby currently has a three-day
+recovery window; Pro and higher have seven days. Render retains logical backups for seven
+days after creation. A point-in-time recovery creates a new database instance for
+validation before switching the application. These are documented service terms, not
+evidence of a database or backup having been created. [Render Postgres recovery and
+backups](https://render.com/docs/postgresql-backups)
+
+Gemini remains a candidate only. Google's current OpenAI-compatibility page documents
+`/v1beta/openai/chat/completions` and separately shows streaming and standard function
+calling examples. It does not demonstrate their combination in one streamed tool-call
+request, which is the mode this adapter needs. Google's Interactions API documents
+streaming function calls, but that is a different protocol and is not implemented by this
+adapter. Therefore Gemini tool streaming is not verified and no Gemini model is recommended
+for production yet. The current compatibility page uses `gemini-helium` in its examples;
+Google's model catalog lists that exact ID. The pricing page currently lists the standard
+paid rate as $1.50 per million input tokens and $7.50 per million output tokens (including
+thinking), and shows a free tier with limited model access. These published rates do not
+confirm this account's access, eligibility, quota, billing state, or actual charges. Free
+tier content may be used to improve Google's products; paid-tier content is not used for
+that purpose under Google's published terms. No provider was selected, configured, or
+called. Keep `GENIE_LLM_PROVIDER=unconfigured` pending account review, compatibility
+verification, terms review, usage limits, and explicit spend authorization. No LLM price is
+included in the infrastructure estimate.
+
+References: [Gemini API regions](https://ai.google.dev/gemini-api/docs/available-regions),
+[OpenAI compatibility](https://ai.google.dev/gemini-api/docs/openai),
+[model catalog](https://ai.google.dev/gemini-api/docs/models),
+[Gemini API pricing and data-use tiers](https://ai.google.dev/gemini-api/docs/pricing), and
+[streaming with function calls (Interactions API)](https://ai.google.dev/gemini-api/docs/streaming).
 
 ## Environment variables
 
@@ -94,7 +153,7 @@ APP_ENV=production MIGRATION_TARGET=production uv run --frozen --python 3.12 \
   alembic -c backend/alembic.ini upgrade head
 ```
 
-Verify revision `0006` using a read-only query before seeding. The existing seed command is:
+After `upgrade head`, verify revision `0007` using a read-only query before seeding. The existing seed command is:
 
 ```sh
 APP_ENV=production uv run --frozen --python 3.12 \
@@ -158,13 +217,8 @@ data into the report.
 
 ## Cost estimate (not a quote)
 
-Render's current [pricing page](https://render.com/pricing) lists the Hobby workspace at
-$0/month, a `1c-2g` web service at $25/month, and a `0.5c-1g` Postgres instance at
-$19/month; Postgres storage is listed at $0.30/GB/month. Assuming one web instance, one
-database, 5 GB database storage, no custom domain, and usage within included bandwidth,
-the indicative subtotal is **about $45.50/month USD**. This is a planning estimate only;
-tax, bandwidth overages, build pipeline overages, backups/retention choices, and changed
-provider prices may add cost. A smaller $7 web instance and $6 Postgres compute tier are
-listed, but 512 MB web memory/256 MB database memory may not be sufficient for this app;
-no capacity test was made. Paid LLM cost is **not estimated** because no provider, model,
-usage volume, or price basis is configured. No resources were created and no cost incurred.
+The itemized assumptions and current official price references are in “Billing, capacity
+and recovery notes” above. The subtotal is an estimate, not a quote or confirmed charge.
+Bandwidth/build overages, taxes, provider price changes, and the actual provisioned
+resource sizes can change it. Paid LLM cost is not estimated because there is no selected
+model or usage volume. No resources were created and no cost was incurred.

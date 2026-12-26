@@ -96,7 +96,7 @@ The tools never set this flag automatically and never combine preview and placem
   exercise the production app over a real loopback uvicorn server with the official MCP
   client.
 
-### Stage 6 Genie architecture (Phases 0–4 implementation)
+### Stage 6 Genie architecture (Phases 0–5 implementation)
 
 ```mermaid
 flowchart LR
@@ -150,13 +150,40 @@ flowchart LR
   uses the same POST and idempotency key plus `Last-Event-ID` to replay later events.
   Browser disconnect does not cancel a possible mutation; the task continues in-process.
   Process restart leaves a turn pending until stale recovery marks uncertain mutations
-  `OUTCOME_UNKNOWN` after ten minutes. There is no distributed job runner or automatic
-  reconciliation of an uncertain Stage 4 placement.
-- **Streaming:** the POST stream is consumed with authenticated Fetch/ReadableStream. The
-  OpenAI-compatible adapter forwards actual provider deltas; providers without streaming
-  use a single completed-text delta, not fabricated chunks. Scripted tests can provide
+  `OUTCOME_UNKNOWN` after ten minutes. Stale `PLACING` pending orders are transitioned to
+  `OUTCOME_UNKNOWN` by a conditional owner-scoped status read after ten minutes; a
+  persisted intent is classified unknown only when startup/placement was interrupted, and
+  no terminal state is overwritten or placement replayed. There is no distributed job
+  runner or automatic reconciliation of an uncertain Stage 4 placement.
+- **Approval audit and reconciliation:** migration `0007` adds `genie_approval_audit`.
+  Accepted approval/acknowledgement/rejection actions write `PROCESSING` first and a
+  terminal outcome derived from the pending-order row. Status reads idempotently
+  reconcile only `PROCESSING` audits from persisted state; ambiguous `PLACING` or
+  `OUTCOME_UNKNOWN` rows remain unresolved and never become failures. A persistent
+  database outage can leave an audit `PROCESSING`. The request UUID correlates logs,
+  response headers, and audit rows but does not prove consent.
+- **Read-only unknown refresh:** `OUTCOME_UNKNOWN` and stale `PLACING` states expose only
+  an authenticated, owner-scoped GET of persisted pending-order status. The UI does not
+  retry placement, call `track_order`, or advance order lifecycle; it tells the user
+  manual resolution is required.
+- **Approval rules:** exactly ₹2,000 (200000 paise) requires ordinary explicit approval;
+  any amount strictly above ₹2,000 requires a separate authenticated high-value
+  acknowledgement. Rejection blocks Genie placement but cannot revoke the unused Stage 4
+  confirmation, which expires normally. Session, owner, Origin, and CSRF checks prove
+  request context only; consent attribution remains an unresolved product/audit limit.
+- **Streaming:** the POST stream is consumed with authenticated Fetch/ReadableStream and
+  persisted events are replayed with stable IDs. The OpenAI-compatible adapter parses
+  provider SSE chunks incrementally, but the agent graph buffers assistant text until a
+  tool-free provider turn completes so speculative pre-tool-call or catalog text is not
+  emitted. Catalog-related turns substitute fixed neutral prose. Persisted SSE replay is
+  implemented; true live assistant-text delivery is not. Scripted tests can supply
   deterministic chunks. Tool calls and results are separate safe events; internal graph
   state and reasoning are never serialized.
+- **Verification prerequisites:** PostgreSQL concurrency coverage for approval/preview
+  requires a freshly revalidated disposable database marker/token and was not run in the
+  latest safe pass; staging must verify reverse-proxy buffering/timeouts, SSE delivery,
+  trusted-proxy identity, and the complete browser approval flow. Consent attribution,
+  live-provider streamed tool-call compatibility, and live assistant text remain open.
 - **Session/persistence:** `POST /api/genie/conversations/{id}/messages` authenticates the
   cookie session, decrypts the associated token for that turn, loads bounded owner-scoped
   history and profile, runs the graph, and persists one user message, one assistant
@@ -243,9 +270,306 @@ flowchart LR
   `GET /api/genie/conversations/{id}`, `GET .../{id}/messages`, `GET .../{id}/events`.
   Existing `/api/v1/auth/*`, `/api/eval/token`, commerce, orders, and `/mcp` routes remain
   unchanged (route handlers now call the shared `accounts` service).
-- **Migration:** `0005` adds the four Phase 2 Genie tables; `0006` adds durable turns,
-  tool execution records, and pending approvals. Only guarded local `twiggy_genie_test`
-  was migrated. Revision `0006` was applied and downgrade/re-upgrade verified.
+- **Migration:** repository head is `0007`. `0005` adds the four Phase 2 Genie tables;
+  `0006` adds durable turns, tool execution records, and pending approvals; `0007` adds
+  the approval audit table. The disposable PostgreSQL verification database was upgraded
+  through `0007` and downgrade/re-upgrade verified. The normal local development database
+  `twiggy_genie` was previously recorded at `0006`; `0007` was prepared but is not applied
+  there, and repository head is not evidence of an applied database revision. The
+  development target guard now requires loopback PostgreSQL on port 5432 targeting
+  `twiggy_genie` with no query overrides; it cannot verify OS host resolution, server
+  identity, or role ownership without connecting, so target identity must be checked
+  before running Alembic.
+
+### Data model
+
+The database is PostgreSQL in deployment and the same SQLAlchemy models run on SQLite
+for isolated tests. Identifiers are UUIDs for application-owned rows and supplied
+dataset IDs for `restaurants` and `dishes`. Money is stored as integer paise in
+`BIGINT`/`INTEGER` columns; coordinates use fixed-point `NUMERIC(9,6)` and destination
+snapshots also record integer microdegrees in JSON. The important relationships are
+shown below; audit/rate-limit and join tables follow the same ownership rules.
+
+```mermaid
+erDiagram
+    USERS ||--|| USER_PROFILES : has
+    USERS ||--o{ USER_PROFILE_ALLERGEN_INPUTS : declares_through_profile
+    USER_PROFILES ||--o{ USER_PROFILE_ALLERGEN_INPUTS : contains
+    USER_PROFILE_ALLERGEN_INPUTS ||--o{ USER_PROFILE_ALLERGEN_MATCHES : resolves_to
+    USERS ||--o{ AUTH_TOKENS : owns
+
+    RESTAURANTS ||--o{ DISHES : offers
+    DISHES ||--o{ DISH_ALLERGENS : declares
+    RESTAURANTS ||--o{ CARTS : selected_by
+    USERS ||--o| CARTS : owns_at_most_one
+    CARTS ||--o{ CART_ITEMS : contains
+    DISHES ||--o{ CART_ITEMS : added_as
+
+    USERS ||--o{ ORDER_CONFIRMATIONS : creates
+    RESTAURANTS ||--o{ ORDER_CONFIRMATIONS : binds
+    ORDER_CONFIRMATIONS ||--o| ORDERS : consumed_by
+    USERS ||--o{ ORDERS : places
+    RESTAURANTS ||--o{ ORDERS : receives
+    ORDERS ||--o{ ORDER_ITEMS : snapshots
+    DISHES ||--o{ ORDER_ITEMS : references
+
+    USERS ||--o{ GENIE_SESSIONS : opens
+    AUTH_TOKENS ||--o{ GENIE_SESSIONS : encrypts
+    USERS ||--o{ GENIE_CONVERSATIONS : owns
+    GENIE_CONVERSATIONS ||--o{ GENIE_MESSAGES : stores
+    GENIE_CONVERSATIONS ||--o{ GENIE_CONVERSATION_EVENTS : persists
+    GENIE_CONVERSATIONS ||--o{ GENIE_TURNS : executes
+    USERS ||--o{ GENIE_TURNS : starts
+    GENIE_TURNS ||--o{ GENIE_TOOL_EXECUTIONS : records
+    USERS ||--o{ GENIE_PENDING_ORDERS : approves
+    GENIE_CONVERSATIONS ||--o{ GENIE_PENDING_ORDERS : produces
+    GENIE_TURNS ||--o{ GENIE_PENDING_ORDERS : captures
+    ORDERS ||--o{ GENIE_PENDING_ORDERS : placed_order_id
+    GENIE_PENDING_ORDERS ||--o{ GENIE_APPROVAL_AUDIT : audited_by
+    GENIE_TURNS ||--o{ GENIE_APPROVAL_AUDIT : correlates
+    USERS ||--o{ GENIE_APPROVAL_AUDIT : acts
+
+    USERS {
+        uuid id PK
+        string email UK
+        string password_hash
+        string account_status
+    }
+    USER_PROFILES {
+        uuid user_id PK
+        text address
+        string city
+        string diet
+        bigint default_budget_paise
+        numeric latitude
+        numeric longitude
+    }
+    USER_PROFILE_ALLERGEN_INPUTS {
+        uuid id PK
+        uuid user_id FK
+        text raw_value
+        text normalized_value
+        string resolution_status
+        int input_ordinal
+    }
+    USER_PROFILE_ALLERGEN_MATCHES {
+        uuid input_id FK
+        string canonical_allergen PK
+    }
+    AUTH_TOKENS {
+        uuid id PK
+        uuid user_id FK
+        string token_hash UK
+        timestamp expires_at
+        timestamp revoked_at
+        timestamp last_used_at
+    }
+    RESTAURANTS {
+        string id PK
+        string name
+        string city
+        string cuisine
+        float rating
+        string open_hours
+        boolean is_open
+        int price_band
+        boolean source_available
+    }
+    DISHES {
+        string id PK
+        string restaurant_id FK
+        string name
+        string veg_type
+        boolean jain_friendly
+        int spice_level
+        int price_paise
+        int prep_minutes
+        boolean is_quarantined
+        boolean source_available
+    }
+    DISH_ALLERGENS {
+        string dish_id FK
+        string allergen
+    }
+    CARTS {
+        uuid id PK
+        uuid user_id FK
+        string restaurant_id FK
+    }
+    CART_ITEMS {
+        uuid cart_id FK
+        string dish_id FK
+        int quantity
+    }
+    ORDER_CONFIRMATIONS {
+        uuid id PK
+        uuid user_id FK
+        string restaurant_id FK
+        uuid cart_id
+        string cart_hash
+        json cart_snapshot
+        bigint total_paise
+        bigint effective_budget_paise
+        boolean requires_high_value_confirmation
+        timestamp expires_at
+        timestamp consumed_at
+    }
+    ORDERS {
+        uuid id PK
+        uuid user_id FK
+        string restaurant_id FK
+        uuid confirmation_id FK
+        uuid cart_id
+        string status
+        string cart_hash
+        bigint total_paise
+        boolean high_value_acknowledged
+        timestamp status_updated_at
+    }
+    ORDER_ITEMS {
+        uuid order_id FK
+        string dish_id FK
+        string dish_name
+        int quantity
+        bigint unit_price_paise
+        bigint line_total_paise
+    }
+    GENIE_SESSIONS {
+        uuid id PK
+        uuid user_id FK
+        uuid auth_token_id FK
+        string session_token_hash UK
+        bytes token_ciphertext
+        string csrf_token
+        timestamp expires_at
+        timestamp revoked_at
+    }
+    GENIE_CONVERSATIONS {
+        uuid id PK
+        uuid user_id FK
+        string title
+    }
+    GENIE_MESSAGES {
+        uuid id PK
+        uuid conversation_id FK
+        int sequence
+        string role
+        text content
+    }
+    GENIE_CONVERSATION_EVENTS {
+        uuid id PK
+        uuid conversation_id FK
+        int sequence
+        string event_type
+        json payload
+    }
+    GENIE_TURNS {
+        uuid id PK
+        uuid user_id FK
+        uuid conversation_id FK
+        string idempotency_key
+        string request_hash
+        string status
+        json result
+    }
+    GENIE_TOOL_EXECUTIONS {
+        uuid id PK
+        uuid turn_id FK
+        string call_key
+        string tool_name
+        string status
+        json safe_result
+        string error_code
+    }
+    GENIE_PENDING_ORDERS {
+        uuid id PK
+        uuid user_id FK
+        uuid conversation_id FK
+        uuid turn_id FK
+        string restaurant_id
+        string cart_id
+        string cart_hash
+        bigint total_paise
+        json preview_summary
+        string confirmation_hash
+        bytes confirmation_ciphertext
+        string status
+        timestamp expires_at
+        uuid placed_order_id FK
+    }
+    GENIE_APPROVAL_AUDIT {
+        uuid id PK
+        uuid user_id FK
+        uuid pending_order_id FK
+        uuid conversation_id FK
+        uuid turn_id FK
+        string action
+        string outcome
+        uuid request_id UK
+    }
+```
+
+- **One cart per user, one restaurant per cart.** `carts.user_id` is unique and
+  `cart_items` uses `(cart_id, dish_id)` as its key, with quantity constrained to 1–99.
+  Cart and order rows reference supplied restaurant/dish IDs; order history uses
+  `RESTRICT` foreign keys so catalog rows cannot be deleted out from under history.
+- **Confirmations are server-side secrets.** `order_confirmations` stores only a SHA-256
+  token hash, the canonical cart/destination snapshot and hash, totals, budget, expiry
+  and consumption time. `orders.confirmation_id` is unique, so at most one order can be
+  created per confirmation. Genie adds encrypted custody (`confirmation_nonce` and
+  `confirmation_ciphertext`, AAD-bound to pending order, user and conversation) in
+  `genie_pending_orders`; only the opaque pending-order UUID and a sanitized summary
+  leave the server.
+- **Conversation, turn and approval records are owner-scoped.** `genie_conversations`
+  own messages, ordered events, turns and pending orders; `genie_turns` makes a
+  conversation turn idempotent by request hash; `genie_tool_executions` records intent
+  before an MCP call; `genie_approval_audit` records one row per accepted approval,
+  acknowledgement or rejection and reconciles from the authoritative pending-order
+  state. Audit rows are operational evidence, not proof of who physically consented.
+- **Supplier dataset fields remain the source of truth.** `restaurants` and `dishes`
+  retain supplied IDs and raw source text; profile allergen inputs/matches separate the
+  user's wording from canonical allergen values. Malformed or missing dish allergen data
+  is represented by `is_quarantined` and excluded fail-closed at the service layer.
+
+### Trade-offs and limitations
+
+- **Guardrails in services, not prompts.** REST and MCP both call the same services so
+  hidden direct-MCP checks cannot bypass allergen, diet, budget, ownership or
+  confirmation rules. The cost is duplicated validation at cart, preview and placement
+  (deliberate, because state can change between steps) and no second commerce path for
+  Genie.
+- **Exactly eight MCP tools.** Retaining the required names/schemas keeps external MCP
+  clients compatible, but gives Genie no cart-removal, quantity-reduction or
+  restaurant-switch tool once a cart is active, and no latest-order lookup in a fresh
+  conversation. Those gaps are accepted and documented rather than hidden behind a
+  prompt or a REST fallback.
+- **Placement is excluded from the model.** `place_order` exists for external MCP
+  clients, but Genie's model never receives it; a separate authenticated approval action
+  calls it through the official MCP client. This deliberately trades some conversational
+  autonomy for a hard server-side confirmation boundary. The server can prove session,
+  owner, Origin and CSRF context, not which human operated the browser; consent
+  attribution remains an unresolved limitation.
+- **Persisted SSE replay over live prose.** Events are stored before delivery and replay
+  with stable IDs, but assistant text is buffered until a tool-free provider turn
+  completes; catalog turns replace generated prose with fixed neutral text. This avoids
+  emitting speculative catalog claims before MCP results arrive, at the cost of true
+  incremental assistant text.
+- **Single-process turn execution.** Turns run in-process with one Uvicorn worker; there
+  is no distributed queue or automatic reconciliation. An interrupted placement becomes
+  `OUTCOME_UNKNOWN` and is never retried automatically. Horizontal scaling would need a
+  different worker/lease design.
+- **Static migration guards.** Development/test/production targets are checked before
+  connecting, but hostname resolution, server identity and role ownership can only be
+  confirmed by an operator with a redacted target check. Repository head (`0007`) is not
+  evidence that a database has applied it.
+- **SQLite test coverage is not PostgreSQL concurrency coverage.** Most tests run on
+  in-memory SQLite for speed; row-lock and concurrent-approval behavior is only proven by
+  the guarded PostgreSQL selection, which requires a runner-created disposable database
+  and a fresh verification marker.
+- **No live model or host verification yet.** The default provider is unconfigured, no
+  real-LLM evaluation has been run, and no hosted deployment or public live link exists.
+  Provider streaming/tool-call compatibility, reverse-proxy SSE behavior and live
+  browser approval remain prerequisites, not claims.
 
 ### Existing REST architecture (Stages 1–4)
 
@@ -332,10 +656,16 @@ flowchart LR
   `X-Vercel-Forwarded-For`/`X-Real-IP` behavior, and `none` ignores forwarded headers. The
   app explicitly sets Secure cookies in production and does not need forwarded scheme
   headers to choose cookie security.
-- **Migration:** Alembic now has an explicit `MIGRATION_TARGET=production` gate. It requires
-  `APP_ENV=production`, a remote PostgreSQL URL, and rejects `twiggy_genie_test`. It does
-  not verify ownership or region; an operator must independently confirm a redacted
-  target identity and approval before running a migration. Current head is `0006`.
+- **Migration:** Alembic now has explicit targets. `production` requires
+  `APP_ENV=production`, a remote PostgreSQL URL and rejects protected names;
+  `development` requires loopback port 5432 and the exact local `twiggy_genie` database
+  with no query overrides; `test` requires a generated disposable database plus marker.
+  The development guard cannot verify OS host resolution, server identity, or role
+  ownership without connecting, and the production guard cannot verify provider
+  ownership or region; an operator must confirm a redacted target identity and approval
+  before running a migration. Repository head is `0007`; the normal local development
+  database was last recorded at `0006` and is not automatically migrated by repository
+  head.
 - **Dataset:** production seeding uses the existing `backend/scripts/ingest.py` only. Its
   input directory is mounted read-only; it verifies the manifest/checksums and JSON/CSV
   parity before its transactional upsert. Missing source rows are soft-deactivated, so

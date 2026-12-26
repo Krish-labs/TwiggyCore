@@ -1,10 +1,10 @@
 """Tool policy, schema validation, and output sanitization for the Genie agent.
 
-All tool side effects are classified from the actual Stage 5 MCP behavior.
+All tool side effects are classified from the actual MCP behavior.
 Read-only tools may be retried once for identical arguments; every mutating,
 sensitive, state-advancing, or high-impact operation is never retried and
-identical attempts are blocked. ``place_order`` is blocked in Phase 3 until the
-server-side Phase 4 approval workflow exists.
+identical attempts are blocked. ``place_order`` remains unavailable to the model;
+only the authenticated server-side approval flow can initiate placement.
 """
 
 from __future__ import annotations
@@ -60,7 +60,7 @@ TOOL_POLICIES: dict[str, ToolPolicy] = {
     "add_to_cart": ToolPolicy("add_to_cart", "mutating", retryable=False),
     "view_cart": ToolPolicy("view_cart", "read_only", retryable=True),
     "preview_order": ToolPolicy("preview_order", "sensitive", retryable=False),
-    # Phase 3: the persistent approval workflow is deferred to Phase 4.
+    # Placement belongs exclusively to the authenticated server approval flow.
     "place_order": ToolPolicy("place_order", "high_impact", retryable=False, allowed=False),
     "track_order": ToolPolicy("track_order", "state_changing_simulation", retryable=False),
     "cancel_order": ToolPolicy("cancel_order", "mutating", retryable=False),
@@ -119,8 +119,8 @@ _PREVIEW_SENSITIVE_KEYS = frozenset({"confirmation_id"})
 
 SAFE_POLICY_MESSAGES = {
     "APPROVAL_REQUIRED": (
-        "Order placement is disabled until the explicit server-side approval workflow is "
-        "available. No order was placed."
+        "Only the authenticated server approval flow can place this order. "
+        "This model tool call was blocked; no order was placed."
     ),
     "TOOL_BUDGET_EXHAUSTED": (
         "I reached the tool-call limit for this turn and stopped before running that action."
@@ -133,6 +133,9 @@ SAFE_POLICY_MESSAGES = {
     ),
     "INVALID_TOOL_ARGUMENTS": (
         "The requested tool arguments were invalid, so nothing was executed."
+    ),
+    "DISH_NOT_IN_VERIFIED_MENU": (
+        "I can only add an item from a menu retrieved in this turn. Please check the menu again."
     ),
     "TOOL_NOT_ALLOWED": "That tool is not available.",
 }

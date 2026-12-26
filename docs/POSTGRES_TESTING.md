@@ -1,85 +1,70 @@
-# PostgreSQL development and test databases
+# PostgreSQL development and disposable test databases
 
-The application uses `DATABASE_URL`. PostgreSQL integration tests use only the
-separate database in `TEST_DATABASE_URL`; the application must never select that
-setting as a fallback. Keep the test database separate because the PostgreSQL
-tests include committed writes (notably the concurrent rate-limit test).
+The application uses `DATABASE_URL`; PostgreSQL tests use only the explicit
+`TEST_DATABASE_URL`. The test harness sets `DATABASE_URL` to a non-connectable
+local sentinel, so accidental application-engine use fails closed. Pytest fixtures
+never create, drop, reset, or migrate databases.
 
-## Local configuration
+## Disposable audit verification
 
-Use placeholders in shell configuration and replace them locally. Do not commit
-real credentials. Passwordless URLs work only when the local PostgreSQL access
-rules permit the selected account to connect without a password.
+Use the one-shot runner for PostgreSQL verification. It does not read `.env` and
+accepts no arbitrary database URL or database name. It connects only to the local
+`postgres` maintenance database on `127.0.0.1:5432`, requires `CREATEDB`, generates
+a UUID-suffixed `twiggy_genie_audit_verify_...` name and a random verification
+token, verifies the name is absent, and creates it without `IF NOT EXISTS`. A
+comment on the new database stores the name-bound token hash; the token itself is
+kept only in the runner process and its children. The runner explicitly blocks
+`twiggy_genie`, `twiggy_genie_test`, and `schedulai`. A name collision, missing
+privilege, marker mismatch, or host/database identity mismatch aborts; it never
+reuses a database. The database is deliberately retained for inspection.
 
-```sh
-export DATABASE_URL='postgresql+psycopg2://YOUR_POSTGRES_USER@127.0.0.1:5432/twiggy_genie'
-export TEST_DATABASE_URL='postgresql+psycopg2://YOUR_POSTGRES_USER@127.0.0.1:5432/twiggy_genie_test'
-```
-
-If a password is required, include a URL-encoded password in each URL locally.
-Do not put an actual password in documentation, shell history, or committed files.
-
-Check PostgreSQL and create the test database only when it is absent:
-
-```sh
-pg_isready -h 127.0.0.1 -p 5432
-export PGUSER='YOUR_POSTGRES_USER'
-if psql -h 127.0.0.1 -p 5432 -d postgres -Atqc \
-  "SELECT 1 FROM pg_database WHERE datname = 'twiggy_genie_test'" | grep -qx 1; then
-  echo 'twiggy_genie_test already exists'
-else
-  createdb -h 127.0.0.1 -p 5432 twiggy_genie_test
-fi
-psql -h 127.0.0.1 -p 5432 -d twiggy_genie_test -Atqc \
-  'SELECT current_database(), inet_server_addr(), inet_server_port()'
-```
-
-## Migrations
-
-Alembic requires an explicit `MIGRATION_TARGET`. For the test database, the
-target is `test`; Alembic selects `TEST_DATABASE_URL` only after validating that
-it is PostgreSQL with the supported driver, has a valid host and port, is named
-exactly `twiggy_genie_test`, and differs from the parsed `DATABASE_URL` target.
-There is no fallback to the development URL.
-
-After confirming the environment variables point to the intended databases,
-apply the migrations to the test database with:
+Set local PostgreSQL credentials through the normal libpq environment or local
+password file, not `.env`; credentials and URLs are never printed. For example:
 
 ```sh
-MIGRATION_TARGET=test \
-DATABASE_URL="$DATABASE_URL" \
-TEST_DATABASE_URL="$TEST_DATABASE_URL" \
-uv run --python 3.12 alembic -c backend/alembic.ini upgrade head
+PGUSER='YOUR_LOCAL_POSTGRES_ROLE' \
+uv run --python 3.12 python backend/scripts/verify_postgres_audit.py
 ```
 
-This explicit command is separate from test execution. Pytest fixtures do not
-create databases or run migrations; they require the test database to already
-be at Alembic revision `0006` (`0006_genie_approval_streaming.py`, Stage 6 Phase 4). Do not use
-an arbitrary URL override to target a database, and never run this command
-against Neon or production. For rollback verification on the guarded test
-database only: `MIGRATION_TARGET=test DATABASE_URL="$DATABASE_URL"
-TEST_DATABASE_URL="$TEST_DATABASE_URL" uv run --python 3.12 alembic -c
-backend/alembic.ini downgrade 0004`, followed by the `upgrade head` command
-above.
+If the local role lacks database-creation privileges or cannot authenticate to
+loopback PostgreSQL, the runner stops without attempting a hosted or existing
+application database.
 
-## Test selections
+## Migration and test sequence
 
-Run non-PostgreSQL tests without connecting to PostgreSQL:
+The runner performs the following only on its newly created, marker-verified
+database:
+
+1. Upgrade from the empty database through `0006`; verify the baseline revision.
+2. Upgrade to `0007`; inspect the audit table, constraints, four foreign keys,
+   unique request ID, index, and timezone-aware timestamp.
+3. Downgrade to `0006`; verify the audit table and index are gone.
+4. Re-upgrade to `0007`; run the PostgreSQL test suite.
+
+Alembic's `MIGRATION_TARGET=test` path validates the strict database-name pattern,
+local host/port, and the verification marker from the local maintenance database
+before connecting to the target. A prefix by itself is not authorization. The
+pytest fixture repeats marker, actual database, server address, port, and revision
+checks before yielding an engine. PostgreSQL selection without the runner's URL
+and token fails closed. The harness never falls back to `DATABASE_URL`.
+
+The runner excludes `backend/tests/test_postgres_mcp.py` because that file invokes
+mutating MCP tools; approval audit tests use a mocked gateway. Existing cart,
+rate-limit, and approval concurrency tests continue using uniquely scoped rows and
+their existing narrow cleanup. A process interruption can leave the disposable
+database or uniquely scoped test rows behind; no broad cleanup is performed.
+
+Run the PostgreSQL verification:
+
+```sh
+uv run --python 3.12 python backend/scripts/verify_postgres_audit.py
+```
+
+Run non-PostgreSQL tests separately when appropriate:
 
 ```sh
 uv run --python 3.12 pytest backend/tests -m "not postgres"
 ```
-
-Run the PostgreSQL integration suite with both database variables configured:
-
-```sh
-uv run --python 3.12 pytest backend/tests -m postgres -vv
-```
-
-Explicit PostgreSQL selection without `TEST_DATABASE_URL` fails during
-collection. The test fixture validates the configured URL before connecting,
-then checks the actual connected database name, host, port, and Alembic revision
-before yielding an engine. It never falls back to `DATABASE_URL`.
 
 ## Transaction and concurrency fixture behavior
 
@@ -144,7 +129,7 @@ APP_ENV=production MIGRATION_TARGET=production uv run --frozen --python 3.12 \
   alembic -c backend/alembic.ini upgrade head
 ```
 
-The current migration revision is `0006`. Verify the migration command and
+The current migration revision is `0007`. Verify the migration command and
 `alembic_version` before dataset initialization. Do not downgrade a production database
 for routine rollback; use a forward migration or the provider's reviewed backup
 procedure.

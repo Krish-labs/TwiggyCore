@@ -12,6 +12,11 @@ venv/
 
 # Environment files
 .env
+.env.*
+!.env.example
+
+# uv cache
+.uv-cache/
 
 # Alembic
 *.db

@@ -81,10 +81,30 @@ MCP_ERROR_MESSAGES = {
     "UNEXPECTED_TOOL_RESPONSE": "The ordering service returned an unexpected response.",
     "INVALID_TOOL_ARGUMENTS": "The ordering service rejected the requested arguments.",
 }
+# Explicit persistence policy for graph-produced SafeEvents: only these event
+# types are stored as conversation events. Internal model/provider reasoning
+# and other non-public event types are intentionally excluded.
+GRAPH_EVENT_TYPES = frozenset(
+    {
+        "agent.completed",
+        "agent.stopped",
+        "agent.error",
+        "tool.allowed",
+        "tool.blocked",
+        "tool.result",
+        "order.preview",
+        "approval.required",
+    }
+)
+
 ERROR_STATUS_CODES = frozenset(
     {
         "MODEL_PROVIDER_UNAVAILABLE",
+        "MODEL_PROVIDER_NOT_CONFIGURED",
+        "MODEL_PROVIDER_AUTH_FAILED",
+        "MODEL_PROVIDER_RATE_LIMITED",
         "MODEL_CONFIGURATION_INVALID",
+        "MODEL_PROVIDER_REQUEST_REJECTED",
         "INVALID_MODEL_RESPONSE",
         "INVALID_MODEL_TOOL_CALL",
         "MCP_AUTH_FAILED",
@@ -128,6 +148,47 @@ def _status_for(error_code: str | None) -> GenieTurnStatus:
     if error_code in ERROR_STATUS_CODES:
         return "error"
     return "completed"
+
+
+def persist_graph_events(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    events: list[SafeEvent],
+    turn_id: uuid.UUID | None = None,
+    now: datetime | None = None,
+) -> None:
+    """Persist graph SafeEvents with their turn association.
+
+    Only policy-approved event types are stored; anything else is dropped.
+    """
+    for event in events:
+        if event.event_type not in GRAPH_EVENT_TYPES:
+            logger.warning(
+                "Genie dropped non-policy event type=%s conversation_id=%s",
+                event.event_type,
+                conversation_id,
+            )
+            continue
+        payload = dict(event.payload)
+        if turn_id is not None:
+            payload["turn_id"] = str(turn_id)
+        try:
+            append_event(
+                db,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                event_type=event.event_type,
+                payload=payload,
+                now=now,
+            )
+        except InvalidEventError:
+            logger.warning(
+                "Genie dropped unsafe event type=%s conversation_id=%s",
+                event.event_type,
+                conversation_id,
+            )
 
 
 async def run_genie_turn(
@@ -175,6 +236,15 @@ async def run_genie_turn(
         raise GenieAgentError("CONVERSATION_NOT_FOUND", "Conversation not found", 404) from None
 
     active_limits = (limits or AgentLimits.from_settings(settings)).normalized()
+    try:
+        active_model = model or get_model_provider()
+    except ModelError as exc:
+        return GenieTurnResult(
+            conversation_id=str(conversation_id),
+            message=exc.safe_message,
+            status="error",
+            error_code=exc.code,
+        )
     history = load_bounded_history(
         db, user_id=user_id, conversation_id=conversation_id, limits=active_limits
     )
@@ -200,7 +270,6 @@ async def run_genie_turn(
     unexpected = False
 
     try:
-        active_model = model or get_model_provider()
         resolved_url = mcp_url if mcp_url is not None else settings.genie_mcp_url
         factory = gateway_factory or McpToolGateway
         gateway = factory(
@@ -398,31 +467,27 @@ async def run_genie_turn(
         final_text = FALLBACK_MESSAGES["completed"]
     final_text = final_text.strip()[:MAX_ASSISTANT_MESSAGE_CHARS]
 
-    # Persist the final assistant message exactly once, regardless of outcome.
-    append_message(
+    # Provider failures are delivered as typed turn errors, not stored as ordinary
+    # assistant conversation text. The SSE completion carries the safe error code.
+    if error_code not in {"INVALID_MODEL_RESPONSE", "INVALID_MODEL_TOOL_CALL"} and not (
+        (error_code or "").startswith("MODEL_")
+    ):
+        append_message(
+            db,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            role="assistant",
+            content=final_text,
+            now=now,
+        )
+    persist_graph_events(
         db,
         user_id=user_id,
         conversation_id=conversation_id,
-        role="assistant",
-        content=final_text,
+        events=events,
+        turn_id=turn_id,
         now=now,
     )
-    for event in events:
-        try:
-            append_event(
-                db,
-                user_id=user_id,
-                conversation_id=conversation_id,
-                event_type=event.event_type,
-                payload=event.payload,
-                now=now,
-            )
-        except InvalidEventError:
-            logger.warning(
-                "Genie dropped unsafe event type=%s conversation_id=%s",
-                event.event_type,
-                conversation_id,
-            )
 
     status: GenieTurnStatus = "error" if unexpected else _status_for(error_code)
     return GenieTurnResult(

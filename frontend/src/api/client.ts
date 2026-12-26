@@ -1,3 +1,5 @@
+import { parseJsonExact } from "./json";
+
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
 
 export class ApiError extends Error {
@@ -61,7 +63,7 @@ export async function api<T>(
     throw new ApiError(response.status, safeMessage(response.status, body));
   }
   if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
+  return parseJsonExact<T>(await response.text());
 }
 
 export function apiUrl(path: string): string {

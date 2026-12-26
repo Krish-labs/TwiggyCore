@@ -5,6 +5,7 @@ from .cart import Cart, CartItem
 from .dish import Dish
 from .dish_allergen import KNOWN_ALLERGENS, DishAllergen
 from .genie import (
+    GenieApprovalAudit,
     GenieConversation,
     GenieConversationEvent,
     GenieMessage,
@@ -47,6 +48,7 @@ __all__ = [
     "GenieConversation",
     "GenieMessage",
     "GenieConversationEvent",
+    "GenieApprovalAudit",
     "GenieTurn",
     "GenieToolExecution",
     "GeniePendingOrder",

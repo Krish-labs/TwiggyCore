@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { acceptEventOnce, createSseParser, streamTurn } from "./streaming";
+import { acceptEventOnce, createSseParser, ProviderReadinessError, streamTurn } from "./streaming";
 import { setCsrfToken } from "./client";
+import type { GenieEvent } from "../types/api";
 
 describe("POST SSE parser", () => {
   it("parses multiple events split across chunks, multiline data and ids", () => {
@@ -11,6 +12,20 @@ describe("POST SSE parser", () => {
     expect(received).toHaveLength(2);
     expect(received[0]).toMatchObject({ id: "c:4", event: "assistant_delta", data: { sequence: 4 } });
     expect(received[1]).toMatchObject({ id: "c:5", event: "assistant_completed", data: { sequence: 5 } });
+  });
+
+  it("preserves order_preview paise amounts above MAX_SAFE_INTEGER as exact strings", () => {
+    const received: GenieEvent[] = [];
+    const parser = createSseParser((event) => received.push(event));
+    parser.feed(
+      'event: order_preview\ndata: {"conversation_id":"c","turn_id":"t","sequence":2,"payload":{"preview":{"pending_order_id":"p1","total_paise":900719925474099101,"line_total_paise":123456789,"items":[{"line_total_paise":900719925474099101}]}}}\n\n',
+      true,
+    );
+    expect(received).toHaveLength(1);
+    const preview = received[0]?.data.payload.preview as { total_paise: unknown; line_total_paise: unknown; items: Array<{ line_total_paise: unknown }> };
+    expect(preview.total_paise).toBe("900719925474099101");
+    expect(preview.line_total_paise).toBe("123456789");
+    expect(preview.items[0]?.line_total_paise).toBe("900719925474099101");
   });
 
   it("ignores malformed payloads and dispatches a final unterminated event", () => {
@@ -52,5 +67,13 @@ describe("streamTurn", () => {
     expect(JSON.parse(String(request.body))).toEqual({ content: "find dinner" });
     expect(lastId).toBe("c:1");
     expect(onEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("surfaces a stable safe readiness code before an SSE stream starts", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      detail: { code: "MODEL_PROVIDER_NOT_CONFIGURED", message: "safe" },
+    }), { status: 503, headers: { "Content-Type": "application/json" } })));
+    await expect(streamTurn({ conversationId: "c", message: "hi", idempotencyKey: "same-key", onEvent: vi.fn() }))
+      .rejects.toBeInstanceOf(ProviderReadinessError);
   });
 });

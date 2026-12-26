@@ -16,10 +16,12 @@ but no host or public URL has been verified, so nothing below is live-verified.
 | Submission deadline is December 27, 2026, 11:59 PM IST | Not an application behavior. | Not applicable. | Confirm the submission is live before the supplied deadline. | IMPLEMENTED | Deadline recorded from the participant-provided brief. | No submission or deployment action was taken. |
 | Production topology supports the implemented long-running SSE and MCP architecture | One container runs FastAPI and same-origin static files with one Uvicorn worker; root MCP mount remains last. | Automated route-order regression tests; Docker build and local container route smoke passed. | Verify one instance, one worker, MCP, SSE proxy headers/timeouts, reconnect and approval on the selected host. | LOCALLY VERIFIED | `Dockerfile`, guarded `SPAFallbackRoute`, `/health/ready` health check. | Provider/proxy not selected; SSE reverse-proxy behavior and graceful shutdown remain NOT VERIFIED live. |
 
-## Deployment evidence as of 2026-12-23 07:17 UTC
+## Deployment evidence as of 2026-12-23 18:42 IST
 
-- Branch `stage-6-genie`, starting commit `b9d9460`; working tree was clean before this
-  preparation. No commit, push, migration, seed, or deployment was performed.
+- Branch `stage-6-genie`, current checkpoint `3c8e731` (`Add secure Render proxy support
+  and staging runbook`); working tree was clean before this documentation update. No
+  commit, push, migration, seed, or deployment was performed. The branch has no upstream;
+  GitHub status could not be checked because DNS resolution failed.
 - Official dataset manifest/checksums and JSON/CSV parity passed locally: 120 restaurants,
   3,000 dishes, 40 intents, 6 cities (20 restaurants each), 3,133 known allergen
   associations, and 6 suspicious restaurant descriptions flagged for audit. This is not
@@ -27,7 +29,10 @@ but no host or public URL has been verified, so nothing below is live-verified.
 - Local same-origin route tests verify static assets, SPA fallback, `/health/live`, `/docs`,
   `/openapi.json`, missing asset 404, and unauthenticated `/mcp` returning 401 through the
   existing MCP auth middleware.
-- Hosting account/CLI and network access to GitHub are unavailable in this environment.
-  Local Docker build and route smoke passed. No provider or public link was selected;
-  cookie-on-HTTPS and production MCP/SSE behavior are unverified.
+- Render account access was not available for inspection: the Render CLI is absent and
+  browser permissions were unavailable. Network access to GitHub failed DNS resolution.
+  Local Docker build and route smoke passed. No provider resource or public link was
+  selected; cookie-on-HTTPS, production MCP/SSE behavior, model connectivity, and the
+  complete public ordering journey are unverified. No deployment or live-link requirement
+  is marked `LIVE VERIFIED`.
 - `GENIE_LLM_PROVIDER` remains unconfigured. No paid model calls were made.

@@ -9,8 +9,10 @@ from sqlalchemy import engine_from_config, pool
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 from backend.app.core.db_urls import (  # noqa: E402
+    validate_migration_target_url,
     validate_production_migration_target,
     validate_test_database_urls,
+    verify_disposable_test_database_marker,
 )
 from backend.app.models import Base  # noqa: E402,F401
 
@@ -24,9 +26,16 @@ if target == "development":
     db_url = os.environ.get("DATABASE_URL")
     if not db_url:
         raise RuntimeError("DATABASE_URL is required for development migrations")
+    # Fail closed on malformed targets, non-PostgreSQL URLs, connection
+    # overrides, and protected database names.
+    validate_migration_target_url(db_url)
 elif target == "test":
     db_url = os.environ.get("TEST_DATABASE_URL")
-    validate_test_database_urls(os.environ.get("DATABASE_URL"), db_url)
+    validated_test_url = validate_test_database_urls(os.environ.get("DATABASE_URL"), db_url)
+    verify_disposable_test_database_marker(
+        validated_test_url, os.environ.get("TWIGGY_PG_TEST_VERIFICATION_TOKEN")
+    )
+    db_url = validated_test_url.render_as_string(hide_password=False)
 elif target == "production":
     db_url = validate_production_migration_target(
         os.environ.get("APP_ENV"), os.environ.get("DATABASE_URL")

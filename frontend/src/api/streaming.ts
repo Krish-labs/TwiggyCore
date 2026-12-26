@@ -1,4 +1,5 @@
 import { apiUrl, getCsrfToken } from "./client";
+import { parseJsonExact } from "./json";
 import type { GenieEvent, StreamEnvelope } from "../types/api";
 
 export interface TurnStreamOptions {
@@ -20,6 +21,13 @@ export class StreamInterruptedError extends Error {
   }
 }
 
+export class ProviderReadinessError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+    this.name = "ProviderReadinessError";
+  }
+}
+
 export function acceptEventOnce(event: GenieEvent, seen: Set<string>): boolean {
   const key = event.id || `${event.data.conversation_id}:${event.data.sequence}`;
   if (seen.has(key)) return false;
@@ -37,7 +45,7 @@ export function createSseParser(onEvent: (event: GenieEvent) => void) {
     if (dataLines.length) {
       const raw = dataLines.join("\n");
       try {
-        const data = JSON.parse(raw) as StreamEnvelope;
+        const data = parseJsonExact<StreamEnvelope>(raw);
         if (data && typeof data === "object" && typeof data.sequence === "number") {
           onEvent({ id: eventId, event: eventName, data });
         }
@@ -108,6 +116,19 @@ export async function streamTurn(options: TurnStreamOptions): Promise<string | u
   }
 
   if (!response.ok) {
+    if (response.status === 503) {
+      try {
+        const body = await response.json() as { detail?: { code?: unknown } };
+        const code = body.detail?.code;
+        if (typeof code === "string" && [
+          "MODEL_PROVIDER_NOT_CONFIGURED", "MODEL_PROVIDER_AUTH_FAILED",
+          "MODEL_PROVIDER_RATE_LIMITED", "MODEL_PROVIDER_UNAVAILABLE",
+          "MODEL_CONFIGURATION_INVALID",
+        ].includes(code)) throw new ProviderReadinessError(code);
+      } catch (error) {
+        if (error instanceof ProviderReadinessError) throw error;
+      }
+    }
     if (response.status === 401) throw new StreamInterruptedError("Your session expired. Sign in again.");
     if (response.status === 403) throw new StreamInterruptedError("This request could not be verified.");
     throw new StreamInterruptedError("Twiggy Genie could not start this turn.");

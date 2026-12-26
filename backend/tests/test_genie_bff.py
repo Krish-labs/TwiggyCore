@@ -728,6 +728,21 @@ def test_existing_eval_token_contract_unchanged_and_demo_matches_profile_validat
     assert body["default_budget_paise"] == 75000
 
 
+def test_demo_budget_accepts_rupee_boundaries_and_rejects_out_of_range(client):
+    for rupees in (500, 450, 1, 92233720368547758):
+        response = _demo(client, budget=rupees)
+        assert response.status_code == 200, f"budget ₹{rupees} was rejected"
+        assert response.json()["default_budget_paise"] == rupees * 100
+
+    for payload in ({"budget": 0}, {"budget": 92233720368547759}, {"budget": None}):
+        response = _demo(client, **payload)
+        assert response.status_code == 422
+    missing = dict(DEMO_PAYLOAD)
+    missing.pop("budget")
+    response = client.post("/api/genie/session/demo", json=missing, headers=ORIGIN_HEADERS)
+    assert response.status_code == 422
+
+
 def test_revoked_twiggy_token_rejects_current_session_but_logout_still_clears(client, session):
     body, raw_cookie = _demo_session(client)
     stored = session.scalar(select(GenieSession))

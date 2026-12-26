@@ -6,6 +6,8 @@ from typing import Literal
 from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from backend.app.core.db_urls import DatabaseConfigurationError, validate_production_database_target
+
 _DEFAULT_DATABASE_URL = "postgresql+psycopg2://user:password@localhost:5432/twiggy_genie"
 _DEFAULT_TOKEN_SECRET = "replace-with-a-long-random-secret"
 _DEFAULT_RATE_LIMIT_HMAC_SECRET = "replace-with-a-different-long-random-secret"
@@ -131,7 +133,7 @@ class Settings(BaseSettings):
     genie_max_tool_calls_per_turn: int = 8
     genie_max_identical_tool_attempts: int = 2
     genie_max_consecutive_tool_failures: int = 3
-    genie_max_model_calls_per_turn: int = 4
+    genie_max_model_calls_per_turn: int = 6
     genie_history_message_limit: int = 20
     genie_history_char_limit: int = 8000
     genie_max_user_message_chars: int = 4000
@@ -318,6 +320,12 @@ class Settings(BaseSettings):
                 "DATABASE_URL must be set to a non-default PostgreSQL URL in "
                 "production/preview environments"
             )
+        try:
+            validate_production_database_target(self.database_url)
+        except DatabaseConfigurationError as exc:
+            raise ValueError(str(exc)) from None
+        if not (self.genie_mcp_url or "").strip():
+            raise ValueError("GENIE_MCP_URL is required in production/preview environments")
         return self
 
 

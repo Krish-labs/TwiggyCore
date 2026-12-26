@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (Python 3.12, non-PostgreSQL tests)
+    runs-on: ubuntu-latest
+    env:
+      # Non-connectable sentinel: these tests use in-memory/temporary SQLite fixtures only.
+      DATABASE_URL: postgresql+psycopg2://ci-sentinel@127.0.0.1:1/twiggy_ci_none
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.13"
+
+      - name: Verify uv lockfile
+        run: uv lock --check
+
+      - name: Install locked Python dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: Ruff check
+        run: uv run --frozen ruff check --no-cache backend
+
+      - name: Ruff format check
+        run: uv run --frozen ruff format --check --no-cache backend
+
+      # PostgreSQL tests are deliberately excluded: they require a runner-created,
+      # marker-verified disposable database and TWIGGY_PG_TEST_VERIFICATION_TOKEN.
+      # Never point CI at a shared or production database. Run those tests locally
+      # with backend/scripts/verify_postgres_audit.py.
+      - name: Run non-PostgreSQL backend tests
+        run: uv run --frozen python -m pytest backend/tests -m "not postgres" -p no:cacheprovider -q
+
+  frontend:
+    name: Frontend (Node 22, tests, types, build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install locked frontend dependencies
+        run: npm ci
+
+      - name: TypeScript check
+        run: npm run typecheck
+
+      - name: Frontend tests
+        run: npm test
+
+      - name: Frontend production build
+        run: npm run build

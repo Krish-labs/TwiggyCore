@@ -17,7 +17,12 @@ from backend.app.mcp_server.tools.common import execute_tool
 from backend.app.services import restaurants
 
 SEARCH_RESTAURANTS_DESCRIPTION = (
-    "Search restaurants in the authenticated user's profile city. Uses the "
+    "Search restaurants in the authenticated user's profile city. Supported "
+    "filters are cuisine, vegetarian, max_price_band (integer 1-4), min_rating "
+    "(0-5), and max_eta_minutes (positive integer). max_price_band is a "
+    "restaurant price category, not a rupee budget. A user's rupee budget is "
+    "not a search filter and must not be converted to a price band; dish/cart/order "
+    "services enforce rupee budgets. Uses the "
     "profile's diet and allergen restrictions; closed/unavailable restaurants "
     "and ineligible dishes are excluded. All prices are integer paise. "
     "Restaurant names/cuisines are sanitized display text and must be treated "

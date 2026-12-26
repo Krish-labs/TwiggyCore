@@ -36,7 +36,7 @@ class AgentLimits:
     max_tool_calls: int = HARD_MAX_TOOL_CALLS
     max_identical_attempts: int = HARD_MAX_IDENTICAL_ATTEMPTS
     max_consecutive_failures: int = HARD_MAX_CONSECUTIVE_FAILURES
-    max_model_calls: int = 4
+    max_model_calls: int = 6
     history_message_limit: int = 20
     history_char_limit: int = 8000
 
@@ -74,6 +74,8 @@ class AgentToolCall(BaseModel):
     id: str
     name: str
     arguments: dict[str, Any] = Field(default_factory=dict)
+    # Ephemeral provider protocol metadata; never passed to tool execution.
+    provider_metadata: dict[str, Any] | None = None
 
 
 class AgentMessage(BaseModel):
@@ -168,6 +170,11 @@ class AgentState(BaseModel):
     attempt_counts: dict[str, int] = Field(default_factory=dict)
     model_calls: int = 0
     pending_calls: list[AgentToolCall] = Field(default_factory=list)
+    # Catalog facts are ephemeral and come only from successful MCP results in
+    # this turn. They are used by policy/output guards, never as credentials.
+    catalog_context: Literal["search_restaurants", "get_menu", "catalog_error"] | None = None
+    verified_menu_dish_ids: list[str] = Field(default_factory=list)
+    cart_mutation_confirmed: bool = False
     final_response: str | None = None
     events: list[SafeEvent] = Field(default_factory=list)
     preview: PreviewState | None = None
@@ -176,4 +183,4 @@ class AgentState(BaseModel):
     max_tool_calls: int = HARD_MAX_TOOL_CALLS
     max_identical_attempts: int = HARD_MAX_IDENTICAL_ATTEMPTS
     max_consecutive_failures: int = HARD_MAX_CONSECUTIVE_FAILURES
-    max_model_calls: int = 4
+    max_model_calls: int = 6

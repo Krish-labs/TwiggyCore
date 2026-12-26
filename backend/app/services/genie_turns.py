@@ -78,6 +78,31 @@ def create_or_get_turn(
         return existing, False
 
 
+def get_existing_turn(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    idempotency_key: str,
+    user_message: str,
+) -> GenieTurn | None:
+    """Find an idempotent replay without creating a turn row."""
+    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+        raise ValueError("idempotency key is required")
+    key = idempotency_key.strip()
+    if len(key) > 128 or any(ord(char) < 33 for char in key):
+        raise ValueError("idempotency key is invalid")
+    row = db.scalar(
+        select(GenieTurn).where(GenieTurn.user_id == user_id, GenieTurn.idempotency_key == key)
+    )
+    if row is not None and (
+        row.request_hash != request_digest(conversation_id, user_message)
+        or row.conversation_id != conversation_id
+    ):
+        raise TurnConflictError("idempotency key conflicts with a different request")
+    return row
+
+
 def begin_tool_execution(
     db: Session, *, turn_id: uuid.UUID, call_key: str, tool_name: str
 ) -> GenieToolExecution:
@@ -181,3 +206,15 @@ def recover_interrupted_turn(db: Session, turn: GenieTurn, *, now=None) -> bool:
         now=current,
     )
     return True
+
+
+__all__ = [
+    "TurnBusyError",
+    "TurnConflictError",
+    "begin_tool_execution",
+    "create_or_get_turn",
+    "finish_tool_execution",
+    "finish_turn",
+    "get_existing_turn",
+    "recover_interrupted_turn",
+]

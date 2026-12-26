@@ -17,7 +17,22 @@ It does not claim a public deployment or live-provider run.
 | 16:00–18:00 | Tests, accessibility, responsive design | `frontend/src/api/*.test.ts`, `frontend/src/order-card.test.tsx`, CSS media/reduced-motion rules |
 | 18:00–20:00 | Limitations and deployment topology | `docs/ARCHITECTURE.md`, `docs/ROUND2_REQUIREMENTS.md` |
 
-## Complete flow
+## Conditional live demonstration
+
+The sequence below is a live demonstration only after a staging deployment has completed
+and its public URL, configured model, HTTPS session behavior, MCP route, and SSE behavior
+have been verified. At this checkpoint there is no public URL and no configured model.
+Do not present a local test or mocked frontend response as a live deployment. If staging
+has not passed those checks by walkthrough time, state that the public demonstration is
+blocked and use code/tests to explain the intended flow without claiming a live result.
+
+When the deployment is verified, open the recorded public HTTPS URL in a fresh/incognito
+browser, complete demo onboarding, and then follow the sequence below. Use a controlled
+test account and do not place a real paid order. For an order strictly above ₹2,000,
+demonstrate the separate approval and high-value acknowledgement only in a safe test
+scenario.
+
+## Complete flow (after deployment verification)
 
 1. Demo onboarding submits the existing `POST /api/genie/session/demo` contract. The
    browser includes `X-Genie-Request: 1`; the backend sets the HttpOnly cookie and returns
